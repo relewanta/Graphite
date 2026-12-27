@@ -2,6 +2,11 @@ import { Injectable } from '@nestjs/common';
 import { Prisma } from '../generated/prisma/client.js';
 import { DatabaseService } from '../database.service.js';
 
+export async function lockUser(tx: Prisma.TransactionClient, userId: string): Promise<void> {
+  // Use the same transaction lock across billing and provisioning in every DB schema.
+  await tx.$queryRaw`SELECT 1 FROM pg_advisory_xact_lock(hashtextextended(${userId}::text, 0))`;
+}
+
 @Injectable()
 export class UsersService {
   constructor(private readonly database: DatabaseService) {}

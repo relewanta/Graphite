@@ -1,31 +1,49 @@
+import { useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { fetchTrial, MiniappError } from './trial-api';
+import { activateTrial, changeOrder, fetchStatus, MiniappError } from './trial-api';
+import type { OrderAction } from './trial-api';
+
+function unauthorized(error: unknown) {
+  return error instanceof MiniappError && error.status === 401;
+}
 
 export function useTrial(initData: string) {
   const client = useQueryClient();
-  const queryKey = ['trial'] as const;
+  const [expired, setExpired] = useState(false);
+  const queryKey = ['subscription', initData] as const;
   const trial = useQuery({
     queryKey,
-    queryFn: () => fetchTrial(initData, 'GET'),
-    retry: (count, error) => !(error instanceof MiniappError && error.status === 401) && count < 1,
+    enabled: !expired,
+    queryFn: async () => {
+      try {
+        return await fetchStatus(initData);
+      } catch (error) {
+        if (unauthorized(error)) setExpired(true);
+        throw error;
+      }
+    },
+    retry: (count, error) => !unauthorized(error) && count < 1,
     refetchInterval: ({ state }) => {
-      if (state.error instanceof MiniappError && state.error.status === 401) return false;
-      if (state.data?.status === 'pending') return 2_000;
-      if (state.data?.status === 'issued') {
-        return Math.max(1_000, Date.parse(state.data.expiresAt) - Date.now());
+      const access = state.data?.access;
+      if (expired || unauthorized(state.error)) return false;
+      if (state.data?.billing?.order || access?.status === 'pending' || access?.status === 'updating') return 2_000;
+      if (access?.status === 'issued' && Date.parse(access.expiresAt) > Date.now()) {
+        return Math.max(1_000, Math.min(60_000, Date.parse(access.expiresAt) - Date.now()));
       }
       return false;
     },
   });
   const activation = useMutation({
-    mutationFn: () => fetchTrial(initData, 'POST'),
-    onSuccess: async (status) => {
-      await client.cancelQueries({ queryKey });
-      client.setQueryData(queryKey, status);
-      if (status.status === 'pending') {
-        await client.invalidateQueries({ queryKey });
+    mutationFn: (action: OrderAction | { type: 'trial' }) => action.type === 'trial'
+      ? activateTrial(initData)
+      : changeOrder(initData, action),
+    onSuccess: () => client.invalidateQueries({ queryKey }, { cancelRefetch: true }),
+    onError: (error) => {
+      if (unauthorized(error)) {
+        setExpired(true);
+        void client.cancelQueries({ queryKey });
       }
     },
   });
-  return { trial, activation };
+  return { trial, activation, expired };
 }

@@ -1,4 +1,4 @@
-import { Controller, Get, Post, Req, Res, UseGuards } from '@nestjs/common';
+import { Controller, Get, HttpCode, Param, ParseUUIDPipe, Post, Req, Res, UseGuards } from '@nestjs/common';
 import { MiniappService } from './miniapp.service.js';
 import { TelegramGuard } from './telegram.guard.js';
 import type { MiniappRequest } from './telegram.guard.js';
@@ -11,6 +11,24 @@ export class MiniappController {
   @Get()
   status(@Req() request: MiniappRequest) {
     return this.miniapp.status(request.telegramId);
+  }
+
+  @Post('renewal')
+  @HttpCode(200)
+  renewal(@Req() request: MiniappRequest) {
+    return this.miniapp.renewal(request.telegramId);
+  }
+
+  @Post('orders/:id/check')
+  @HttpCode(200)
+  check(@Req() request: MiniappRequest, @Param('id', ParseUUIDPipe) id: string) {
+    return this.miniapp.order(request.telegramId, id.toLowerCase(), 'recheck');
+  }
+
+  @Post('orders/:id/cancel')
+  @HttpCode(200)
+  cancel(@Req() request: MiniappRequest, @Param('id', ParseUUIDPipe) id: string) {
+    return this.miniapp.order(request.telegramId, id.toLowerCase(), 'close');
   }
 
   @Post('trial')

@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { useTrial } from './use-trial';
 import { MiniappError } from './trial-api';
 
+const priceFormat = new Intl.NumberFormat('ru', { style: 'currency', currency: 'RUB' });
 const dateFormat = new Intl.DateTimeFormat('ru', { dateStyle: 'medium', timeStyle: 'short' });
 
 function Key({ url }: { url: string }) {
@@ -24,40 +25,79 @@ function Key({ url }: { url: string }) {
 }
 
 export function TrialScreen({ initData }: { initData: string }) {
-  const { trial, activation } = useTrial(initData);
+  const { trial, activation, expired } = useTrial(initData);
   const error = activation.error ?? trial.error;
-  const state = trial.data;
+  const state = trial.data?.access;
+  const billing = trial.data?.billing;
+  const order = billing?.order;
 
-  if (error instanceof MiniappError && error.status === 401) {
-    return <p role="alert">{error.message}</p>;
-  }
+  if (expired) return <p role="alert">Откройте Graphite заново из Telegram.</p>;
   if (trial.isPending) {
     return <p role="status">Загружаем данные…</p>;
   }
 
   return (
     <>
-      {error && <p role="alert">Не удалось обновить данные. Попробуйте ещё раз.</p>}
+      {error && <p role="alert">{error instanceof MiniappError ? error.message : "Не удалось обновить данные. Попробуйте ещё раз."}</p>}
       {!state && <button type="button" onClick={() => void trial.refetch()}>Повторить запрос</button>}
       {state?.status === 'available' && (
         <>
           <p>Пробный доступ на 3 дня. До 3 устройств, трафик без ограничений.</p>
-          <button type="button" disabled={activation.isPending} onClick={() => activation.mutate()}>
+          <button type="button" disabled={activation.isPending} onClick={() => activation.mutate({ type: 'trial' })}>
             Получить пробный доступ
           </button>
         </>
       )}
+      {state?.status === 'updating' && <p role="status">Оплата подтверждена, доступ обновляется</p>}
       {state?.status === 'pending' && <p role="status">Готовим ссылку подписки…</p>}
       {state?.status === 'failed' && <p role="alert">Не удалось выдать пробный доступ. Обратитесь в поддержку.</p>}
       {state?.status === 'issued' && Date.parse(state.expiresAt) > Date.now() && (
         <>
-          <p>Пробный доступ до {dateFormat.format(new Date(state.expiresAt))}.</p>
+          <p>{state.paid ? "Доступ" : "Пробный доступ"} до {dateFormat.format(new Date(state.expiresAt))}.</p>
           <Key url={state.subscriptionUrl} />
         </>
       )}
       {(state?.status === 'expired' ||
         (state?.status === 'issued' && Date.parse(state.expiresAt) <= Date.now())) &&
-        <p>Пробный доступ закончился.</p>}
+        <p>{state.paid ? "Доступ закончился." : "Пробный доступ закончился."}</p>}
+      {billing && (
+        <section aria-label="Оплата">
+          <p>30 дней, до 3 устройств, безлимитный трафик. {priceFormat.format(billing.priceKopecks / 100)}</p>
+          {(!order || order.state === 'REVIEW') && (
+            <button type="button" disabled={activation.isPending} onClick={() => activation.mutate({ type: 'renewal' })}>
+              {state?.status === 'issued' || state?.status === 'expired' || state?.status === 'updating'
+                ? 'Продлить подписку' : 'Купить подписку'}
+            </button>
+          )}
+          {order && (
+            <>
+              <p>Счёт на {priceFormat.format(order.amountKopecks / 100)}</p>
+              {order.state === 'CREATING' && <p role="status">Создаём платёжную ссылку…</p>}
+              {order.state === 'CLOSING' && <p role="status">Закрываем счёт…</p>}
+              {(order.state === 'UNKNOWN' || order.state === 'REVIEW') &&
+                <p role="status">Статус оплаты уточняется. Проверка продолжится автоматически.</p>}
+              {order.state === 'WAITING' && (
+                <p>Ожидаем оплату{order.deadline ? ` до ${dateFormat.format(new Date(order.deadline))}` : ''}.</p>
+              )}
+              {order.url && (
+                <a href={order.url} target="_blank" rel="noopener noreferrer">
+                  {order.transactionPending ? 'Вернуться к оплате в том же браузере' : 'Оплатить через СБП'}
+                </a>
+              )}
+              <p>
+                <button type="button" disabled={activation.isPending} onClick={() => activation.mutate({ type: 'check', id: order.id })}>
+                  Проверить оплату
+                </button>
+                {order.canCancel && (
+                  <button type="button" disabled={activation.isPending} onClick={() => activation.mutate({ type: 'cancel', id: order.id })}>
+                    Отменить счёт
+                  </button>
+                )}
+              </p>
+            </>
+          )}
+        </section>
+      )}
     </>
   );
 }

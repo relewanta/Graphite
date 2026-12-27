@@ -1,10 +1,15 @@
 import { Injectable } from '@nestjs/common';
-import type { TrialStatus } from '@graphite/shared';
+import type { AccessStatus, TrialStatus } from '@graphite/shared';
 import { DatabaseService } from '../database.service.js';
-import { Prisma } from '../generated/prisma/client.js';
+import type { Prisma } from '../generated/prisma/client.js';
 import type { Subscription } from '../generated/prisma/client.js';
+import { lockUser } from '../users/users.service.js';
 import { PanelTasks } from '../panel/panel-tasks.js';
 import type { PanelAccount } from '../panel/remnawave.js';
+
+export function paidExpiry(now: Date, previous: Date | null, days: number): Date {
+  return new Date(Math.max(now.getTime(), previous?.getTime() ?? 0) + days * 86_400_000);
+}
 
 @Injectable()
 export class TrialsService {
@@ -18,27 +23,48 @@ export class TrialsService {
   }
 
   async reserve(userId: string, telegramId: number, mainSquadUuid: string): Promise<TrialStatus> {
-    const existing = await this.status(userId);
-    if (existing.status !== 'available') {
-      return existing;
-    }
-
-    try {
-      await this.database.client.$transaction(async (tx) => {
-        const subscription = await tx.subscription.create({ data: { userId } });
-        await this.tasks.enqueue(tx, subscription.id, telegramId, mainSquadUuid);
-      });
-    } catch (error) {
-      if (!(error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002')) {
-        throw error;
-      }
-      const winner = await this.status(userId);
-      if (winner.status === 'available') {
-        throw error;
-      }
-      return winner;
-    }
+    await this.database.client.$transaction(async (tx) => {
+      await lockUser(tx, userId);
+      if (await tx.subscription.findUnique({ where: { userId } })) return;
+      const subscription = await tx.subscription.create({ data: { userId } });
+      await this.tasks.enqueue(tx, subscription.id, telegramId, mainSquadUuid);
+    });
     return this.status(userId);
+  }
+
+  async access(userId: string | undefined, now = new Date()): Promise<AccessStatus> {
+    const subscription = userId
+      ? await this.database.client.subscription.findUnique({ where: { userId } })
+      : null;
+    if (subscription?.paidUntil && subscription.state === 'PENDING') {
+      return { status: 'updating' };
+    }
+    return { ...this.describe(subscription, now), ...(subscription?.paidUntil ? { paid: true } : {}) };
+  }
+
+  provisioningTarget(subscriptionId: string, tx: Prisma.TransactionClient = this.database.client) {
+    return tx.subscription.findUniqueOrThrow({
+      where: { id: subscriptionId },
+      select: { userId: true, paidUntil: true, panelUserId: true },
+    });
+  }
+
+  async applyPayment(
+    tx: Prisma.TransactionClient,
+    userId: string,
+    telegramId: number,
+    mainSquadUuid: string,
+    now: Date,
+    days: number,
+  ): Promise<void> {
+    const existing = await tx.subscription.findUnique({ where: { userId } });
+    const paidUntil = paidExpiry(now, existing?.paidUntil ?? existing?.expiresAt ?? null, days);
+    const subscription = await tx.subscription.upsert({
+      where: { userId },
+      create: { userId, paidUntil },
+      update: { paidUntil, state: 'PENDING' },
+    });
+    await this.tasks.enqueuePaid(tx, subscription.id, telegramId, mainSquadUuid, paidUntil, now);
   }
 
   async confirm(

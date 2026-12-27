@@ -25,6 +25,7 @@ model User {
   id            String         @id @default(uuid()) @db.Uuid
   identities    AuthIdentity[]
   subscription  Subscription?
+  orders        Order[]
 
   @@map("users")
 }
@@ -45,6 +46,7 @@ model Subscription {
   user               User       @relation(fields: [userId], references: [id])
   state              TrialState @default(PENDING)
   expiresAt          DateTime?  @map("expires_at") @db.Timestamptz(3)
+  paidUntil          DateTime?  @map("paid_until") @db.Timestamptz(3)
   panelUserId        BigInt?    @unique @map("panel_user_id")
   subscriptionUrl    String?    @map("subscription_url")
   task               PanelTask?
@@ -66,4 +68,93 @@ model PanelTask {
 
   @@index([state, nextAttemptAt])
   @@map("panel_tasks")
+}
+
+enum OrderState {
+  CREATING
+  WAITING
+  CLOSING
+  UNKNOWN
+  CLOSED
+  PAID
+  REVIEW
+}
+
+model Order {
+  id              String     @id @default(uuid()) @db.Uuid
+  sequence        BigInt     @unique @default(autoincrement())
+  userId          String     @map("user_id") @db.Uuid
+  user            User       @relation(fields: [userId], references: [id])
+  telegramId      BigInt     @map("telegram_id")
+  amountKopecks   Int        @map("amount_kopecks")
+  days            Int
+  devices         Int
+  mainSquadUuid   String     @map("main_squad_uuid") @db.Uuid
+  trafficBytes    BigInt     @map("traffic_bytes")
+  state           OrderState @default(CREATING)
+  idempotencyKey  String     @unique @map("idempotency_key") @db.Uuid
+  requestBody     String     @map("request_body")
+  createStartedAt DateTime?  @map("create_started_at") @db.Timestamptz(3)
+  createBlocked   Boolean    @default(false) @map("create_blocked")
+  linkId          String?    @unique @map("link_id") @db.Uuid
+  linkUrl         String?    @map("link_url")
+  linkExpiresAt   DateTime   @map("link_expires_at") @db.Timestamptz(3)
+  paymentDeadline DateTime?  @map("payment_deadline") @db.Timestamptz(3)
+  canCancel       Boolean    @default(false) @map("can_cancel")
+  closeRequested  Boolean    @default(false) @map("close_requested")
+  superseded      Boolean    @default(false)
+  appliedAt       DateTime?  @map("applied_at") @db.Timestamptz(3)
+  nextCheckAt     DateTime?  @default(now()) @map("next_check_at") @db.Timestamptz(3)
+  payment         Payment?
+  callbacks       BillingCallback[]
+  notices         BillingNotice[]
+
+  @@index([userId, sequence])
+  @@index([nextCheckAt])
+  @@map("orders")
+}
+
+model Payment {
+  id      String @id @db.Uuid
+  orderId String @unique @map("order_id") @db.Uuid
+  order   Order  @relation(fields: [orderId], references: [id])
+  status  String
+
+  @@map("payments")
+}
+
+model BillingCallback {
+  key         String   @id
+  orderId     String?  @map("order_id") @db.Uuid
+  order       Order?   @relation(fields: [orderId], references: [id])
+  linkId      String?  @map("link_id") @db.Uuid
+  paymentId   String   @map("payment_id") @db.Uuid
+  body        Json
+  nextCheckAt DateTime? @default(now()) @map("next_check_at") @db.Timestamptz(3)
+
+  @@index([nextCheckAt])
+  @@map("billing_callbacks")
+}
+
+model BillingNotice {
+  orderId       String    @map("order_id") @db.Uuid
+  order         Order     @relation(fields: [orderId], references: [id])
+  kind          String
+  telegramId    BigInt    @map("telegram_id")
+  text          String
+  nextAttemptAt DateTime? @default(now()) @map("next_attempt_at") @db.Timestamptz(3)
+
+  @@id([orderId, kind])
+  @@index([nextAttemptAt])
+  @@map("billing_notices")
+}
+
+model BillingAudit {
+  id        String   @id @default(uuid()) @db.Uuid
+  orderId   String   @map("order_id") @db.Uuid
+  action    String
+  result    String
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  @@map("audit_log")
 }

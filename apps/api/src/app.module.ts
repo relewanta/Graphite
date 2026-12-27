@@ -1,6 +1,10 @@
 import 'reflect-metadata';
 import { Module } from '@nestjs/common';
 import { NestFactory } from '@nestjs/core';
+import { BILLING, BillingService } from './billing/billing.service.js';
+import type { BillingConfig } from './billing/billing.service.js';
+import { PlategaController } from './billing/platega.controller.js';
+import type { Platega } from './billing/platega.js';
 import { DatabaseService } from './database.service.js';
 import { HealthController } from './health.controller.js';
 import { MiniappController } from './miniapp/miniapp.controller.js';
@@ -12,17 +16,29 @@ import { TrialsService } from './subscriptions/trials.service.js';
 import { UsersService } from './users/users.service.js';
 
 @Module({
-  controllers: [HealthController, MiniappController],
+  controllers: [HealthController, MiniappController, PlategaController],
   providers: [MiniappService, PanelTasks, TrialsService, UsersService],
 })
 class AppModule {}
 
-export function createApp(databaseUrl: string, miniappConfig: MiniappConfig) {
+export function createApp(
+  databaseUrl: string,
+  miniappConfig: MiniappConfig,
+  billingConfig: BillingConfig | null = null,
+  provider?: Platega,
+) {
   return NestFactory.create(
     {
       module: AppModule,
       providers: [
         { provide: MINIAPP_CONFIG, useValue: miniappConfig },
+        {
+          provide: BILLING,
+          inject: [DatabaseService, TrialsService],
+          useFactory: (database: DatabaseService, trials: TrialsService) => billingConfig
+            ? new BillingService(database, trials, billingConfig, provider)
+            : null,
+        },
         {
           provide: DatabaseService,
           useFactory: () => new DatabaseService(databaseUrl),

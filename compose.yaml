@@ -4,6 +4,18 @@ x-workspace-image: &workspace-image
 x-database-env: &database-env
   DATABASE_URL: ${DATABASE_URL:-postgresql://graphite:${POSTGRES_PASSWORD}@db:5432/graphite}
 
+x-billing-env: &billing-env
+  BILLING_ENABLED: ${BILLING_ENABLED:-false}
+  PLATEGA_BASE_URL: ${PLATEGA_BASE_URL:-https://api.payplatform.cc}
+  PLATEGA_MERCHANT_ID: ${PLATEGA_MERCHANT_ID-}
+  PLATEGA_SECRET: ${PLATEGA_SECRET-}
+  PLAN_PRICE_KOPECKS: ${PLAN_PRICE_KOPECKS-}
+  BILLING_ADMIN_TELEGRAM_ID: ${BILLING_ADMIN_TELEGRAM_ID-}
+  PLATEGA_IDEMPOTENCY_WINDOW_SECONDS: ${PLATEGA_IDEMPOTENCY_WINDOW_SECONDS-}
+  MINIAPP_URL: ${MINIAPP_URL-https://my.kalitka.stream}
+  TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN-}
+  REMNAWAVE_MAIN_SQUAD_UUID: ${REMNAWAVE_MAIN_SQUAD_UUID-}
+
 services:
   db:
     image: postgres:17-alpine
@@ -28,9 +40,7 @@ services:
     init: true
     command: ["node", "apps/api/dist/main.js"]
     environment:
-      <<: *database-env
-      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN-}
-      REMNAWAVE_MAIN_SQUAD_UUID: ${REMNAWAVE_MAIN_SQUAD_UUID-}
+      <<: [*database-env, *billing-env]
     ports:
       - "127.0.0.1:3000:3000"
     depends_on:
@@ -48,9 +58,9 @@ services:
     restart: unless-stopped
     init: true
     command: ["node", "apps/api/dist/subscriptions/worker-main.js"]
-    stop_grace_period: 25s
+    stop_grace_period: 100s
     environment:
-      <<: *database-env
+      <<: [*database-env, *billing-env]
       REMNAWAVE_BASE_URL: ${REMNAWAVE_BASE_URL-https://dash.kalitka.stream}
       REMNAWAVE_API_TOKEN: ${REMNAWAVE_API_TOKEN-}
     depends_on:

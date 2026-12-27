@@ -59,3 +59,30 @@ export function readRemnawaveConfig(env: NodeJS.ProcessEnv) {
     token: required(env, 'REMNAWAVE_API_TOKEN'),
   };
 }
+
+function positiveInteger(env: NodeJS.ProcessEnv, name: string, maximum = Number.MAX_SAFE_INTEGER): number {
+  const value = required(env, name);
+  const number = Number(value);
+  if (!/^[1-9]\d*$/.test(value) || !Number.isSafeInteger(number) || number > maximum) {
+    throw new Error(`${name} must be a positive integer no greater than ${maximum}.`);
+  }
+  return number;
+}
+
+export function readBillingConfig(env: NodeJS.ProcessEnv) {
+  const enabled = env.BILLING_ENABLED || 'false';
+  if (enabled === 'false') return null;
+  if (enabled !== 'true') throw new Error('BILLING_ENABLED must be true or false.');
+  return {
+    baseUrl: env.PLATEGA_BASE_URL ? httpsOrigin(env, 'PLATEGA_BASE_URL') : 'https://api.payplatform.cc',
+    merchantId: required(env, 'PLATEGA_MERCHANT_ID'),
+    secret: required(env, 'PLATEGA_SECRET'),
+    priceKopecks: positiveInteger(env, 'PLAN_PRICE_KOPECKS', 2_147_483_647),
+    adminTelegramId: positiveInteger(env, 'BILLING_ADMIN_TELEGRAM_ID'),
+    retryWindowMs: env.PLATEGA_IDEMPOTENCY_WINDOW_SECONDS
+      ? 1_000 * positiveInteger(env, 'PLATEGA_IDEMPOTENCY_WINDOW_SECONDS', 86_400 * 365)
+      : 0,
+    miniappUrl: readMiniappUrl(env),
+    mainSquadUuid: readMainSquadUuid(env),
+  };
+}

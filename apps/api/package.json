@@ -3,6 +3,7 @@
   "private": true,
   "type": "module",
   "scripts": {
+    "billing:order": "node dist/billing/order-main.js",
     "build": "pnpm db:generate && tsc -p tsconfig.build.json",
     "typecheck": "tsc --noEmit",
     "db:generate": "prisma generate --config prisma.config.ts",

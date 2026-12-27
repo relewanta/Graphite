@@ -96,3 +96,34 @@ it('logs method and path for an unrelated 404 without copying secrets from the r
     retryable: false,
   });
 });
+
+it('renews an expired account by its original numeric ID and restores ACTIVE with the main squad', async () => {
+  const renewal = { ...trial, expiresAt: new Date('2027-01-26T09:00:00Z') };
+  const fetcher = vi.fn<typeof fetch>().mockResolvedValue(Response.json({
+    response: { ...account, expireAt: renewal.expiresAt.toISOString() },
+  }));
+  const client = new RemnawaveClient('https://panel.example.test', 'fixture-token', fetcher);
+
+  expect(await client.provisionPaid(renewal, 42n)).toEqual({ id: 42, subscriptionUrl });
+  expect(fetcher).toHaveBeenCalledTimes(1);
+  const [url, options] = fetcher.mock.calls[0];
+  expect(String(url)).toBe('https://panel.example.test/api/users');
+  expect(options?.method).toBe('PATCH');
+  expect(JSON.parse(String(options?.body))).toEqual({
+    id: 42, status: 'ACTIVE', expireAt: renewal.expiresAt.toISOString(),
+    trafficLimitBytes: 0, trafficLimitStrategy: 'NO_RESET', hwidDeviceLimit: 3,
+    activeInternalSquads: [uuid],
+  });
+});
+
+it('recovers paid access by finding and updating an account with an old expiry', async () => {
+  const renewal = { ...trial, expiresAt: new Date('2027-01-26T09:00:00Z') };
+  const fetcher = vi.fn<typeof fetch>()
+    .mockResolvedValueOnce(Response.json({ response: { ...account, status: 'EXPIRED' } }))
+    .mockResolvedValueOnce(Response.json({ response: { ...account, expireAt: renewal.expiresAt.toISOString() } }));
+  const client = new RemnawaveClient('https://panel.example.test', 'fixture-token', fetcher);
+
+  expect(await client.provisionPaid(renewal, null)).toEqual({ id: 42, subscriptionUrl });
+  expect(fetcher.mock.calls.map(([, options]) => options?.method)).toEqual(['GET', 'PATCH']);
+  expect(JSON.parse(String(fetcher.mock.calls[1][1]?.body)).id).toBe(42);
+});
