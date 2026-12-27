@@ -1,4 +1,4 @@
-FROM node:24-bookworm-slim
+FROM node:24-bookworm-slim AS workspace
 
 ENV COREPACK_HOME=/opt/corepack
 
@@ -16,4 +16,8 @@ COPY packages/shared/package.json packages/shared/
 RUN pnpm install --frozen-lockfile
 
 COPY . .
-RUN pnpm --filter @graphite/api build
+RUN pnpm --filter @graphite/api build && pnpm --filter @graphite/miniapp build
+
+FROM caddy:2-alpine AS gateway
+COPY Caddyfile /etc/caddy/Caddyfile
+COPY --from=workspace /workspace/apps/miniapp/dist/ /srv/

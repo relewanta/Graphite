@@ -8,13 +8,14 @@ TypeScript (strict), pnpm workspaces, NestJS, PostgreSQL, Prisma, grammY, React 
 
 ## Команды
 - `docker compose up --build` запускает проект.
-- `docker compose build api` пересобирает образ для проверок после правок.
-- `docker compose run --rm api pnpm test` запускает тесты.
-- `docker compose run --rm api pnpm lint` запускает ESLint.
-- `docker compose run --rm api pnpm typecheck` проверяет типы.
-- `docker compose run --rm api pnpm db:validate` проверяет схему Prisma.
-- `docker compose run --rm --user "$(id -u):$(id -g)" -v "$PWD/apps/api/prisma:/workspace/apps/api/prisma" api pnpm db:migrate:dev --name migration_name` создаёт миграцию в локальной базе и сохраняет SQL в рабочем дереве.
-- `docker compose run --rm api pnpm db:migrate:deploy` применяет сохранённые миграции после пересборки образа.
+- `docker compose --env-file .env.example build api` пересобирает образ для проверок после правок.
+- `docker compose --env-file .env.example up -d --wait db` запускает локальный PostgreSQL для проверок и разработки миграций.
+- `docker compose --env-file .env.example run --rm --no-deps api pnpm test` запускает тесты.
+- `docker compose --env-file .env.example run --rm --no-deps api pnpm lint` запускает ESLint.
+- `docker compose --env-file .env.example run --rm --no-deps api pnpm typecheck` проверяет типы.
+- `docker compose --env-file .env.example run --rm --no-deps api pnpm db:validate` проверяет схему Prisma.
+- `docker compose --env-file .env.example run --rm --no-deps --user "$(id -u):$(id -g)" -v "$PWD/apps/api/prisma:/workspace/apps/api/prisma" api pnpm db:migrate:dev --name migration_name` создаёт миграцию в локальной базе и сохраняет SQL в рабочем дереве.
+- `docker compose run --rm migrate` применяет сохранённые миграции после пересборки образа.
 
 ## Как работать
 1. Для задачи больше одного файла сначала предложи план и дождись «ок».

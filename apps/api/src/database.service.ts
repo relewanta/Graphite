@@ -5,14 +5,15 @@ import { PrismaClient } from './generated/prisma/client.js';
 
 @Injectable()
 export class DatabaseService implements OnApplicationShutdown {
-  private readonly client: PrismaClient;
+  readonly client: PrismaClient;
   private readonly logger = new Logger(DatabaseService.name);
 
   constructor(databaseUrl: string) {
+    const schema = new URL(databaseUrl).searchParams.get('schema') ?? undefined;
     const adapter = new PrismaPg({
       connectionString: databaseUrl,
       connectionTimeoutMillis: 2_000,
-    });
+    }, { schema });
     this.client = new PrismaClient({ adapter });
   }
 

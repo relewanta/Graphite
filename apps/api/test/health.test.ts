@@ -16,7 +16,10 @@ describe('GET /health', () => {
       body: 'unavailable',
     },
   ])('returns $status when PostgreSQL is $database', async ({ url, status, body }) => {
-    const app = await createApp(url());
+    const app = await createApp(url(), {
+      botToken: 'test-bot-token',
+      mainSquadUuid: '56e53ade-2182-46cf-a3af-5b1887d7e276',
+    });
     try {
       await app.listen(0, '127.0.0.1');
       const response = await fetch(`${await app.getUrl()}/health`);

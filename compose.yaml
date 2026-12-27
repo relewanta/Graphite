@@ -1,6 +1,8 @@
 x-workspace-image: &workspace-image
   image: graphite-workspace:local
   pull_policy: never
+x-database-env: &database-env
+  DATABASE_URL: ${DATABASE_URL-postgresql://graphite@db:5432/graphite}
 
 services:
   db:
@@ -19,18 +21,63 @@ services:
       retries: 15
   api:
     <<: *workspace-image
-    build: .
+    build:
+      context: .
+      target: workspace
     init: true
     command: ["node", "apps/api/dist/main.js"]
     environment:
-      DATABASE_URL: ${DATABASE_URL-postgresql://graphite@db:5432/graphite}
+      <<: *database-env
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN-}
+      REMNAWAVE_MAIN_SQUAD_UUID: ${REMNAWAVE_MAIN_SQUAD_UUID-}
     ports:
       - "127.0.0.1:3000:3000"
     depends_on:
+      migrate:
+        condition: service_completed_successfully
+  migrate:
+    <<: *workspace-image
+    command: ["pnpm", "db:migrate:deploy"]
+    environment: *database-env
+    depends_on:
       db:
         condition: service_healthy
+  worker:
+    <<: *workspace-image
+    init: true
+    command: ["node", "apps/api/dist/subscriptions/worker-main.js"]
+    stop_grace_period: 25s
+    environment:
+      <<: *database-env
+      REMNAWAVE_BASE_URL: ${REMNAWAVE_BASE_URL-https://dash.kalitka.stream}
+      REMNAWAVE_API_TOKEN: ${REMNAWAVE_API_TOKEN-}
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+  bot:
+    <<: *workspace-image
+    init: true
+    command: ["node", "apps/api/dist/bot/main.js"]
+    environment:
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN-}
+      MINIAPP_URL: ${MINIAPP_URL-https://my.kalitka.stream}
+  caddy:
+    build:
+      context: .
+      target: gateway
+    environment:
+      MINIAPP_URL: ${MINIAPP_URL-https://my.kalitka.stream}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - caddy-data:/data
+      - caddy-config:/config
+    depends_on:
+      - api
   miniapp:
     <<: *workspace-image
+    profiles: ["dev"]
     command: ["pnpm", "--filter", "@graphite/miniapp", "dev"]
     ports:
       - "127.0.0.1:5173:5173"
@@ -42,3 +89,5 @@ services:
 
 volumes:
   postgres-data:
+  caddy-data:
+  caddy-config:

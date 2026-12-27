@@ -8,3 +8,62 @@ generator client {
 datasource db {
   provider = "postgresql"
 }
+
+enum TrialState {
+  PENDING
+  ISSUED
+  FAILED
+}
+
+enum PanelTaskState {
+  PENDING
+  DONE
+  FAILED
+}
+
+model User {
+  id            String         @id @default(uuid()) @db.Uuid
+  identities    AuthIdentity[]
+  subscription  Subscription?
+
+  @@map("users")
+}
+
+model AuthIdentity {
+  provider   String
+  externalId String @map("external_id")
+  userId     String @map("user_id") @db.Uuid
+  user       User   @relation(fields: [userId], references: [id])
+
+  @@id([provider, externalId])
+  @@map("auth_identities")
+}
+
+model Subscription {
+  id                 String     @id @default(uuid()) @db.Uuid
+  userId             String     @unique @map("user_id") @db.Uuid
+  user               User       @relation(fields: [userId], references: [id])
+  state              TrialState @default(PENDING)
+  expiresAt          DateTime?  @map("expires_at") @db.Timestamptz(3)
+  panelUserId        BigInt?    @unique @map("panel_user_id")
+  subscriptionUrl    String?    @map("subscription_url")
+  task               PanelTask?
+
+  @@map("subscriptions")
+}
+
+model PanelTask {
+  id             String         @id @default(uuid()) @db.Uuid
+  subscriptionId String         @unique @map("subscription_id") @db.Uuid
+  subscription   Subscription   @relation(fields: [subscriptionId], references: [id])
+  username       String         @unique
+  telegramId     BigInt         @map("telegram_id")
+  mainSquadUuid  String         @map("main_squad_uuid") @db.Uuid
+  state          PanelTaskState @default(PENDING)
+  expiresAt      DateTime?      @map("expires_at") @db.Timestamptz(3)
+  nextAttemptAt  DateTime       @default(now()) @map("next_attempt_at") @db.Timestamptz(3)
+  attempts       Int            @default(0)
+
+  @@index([state, nextAttemptAt])
+  @@map("panel_tasks")
+}

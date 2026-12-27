@@ -17,6 +17,8 @@
     "@nestjs/platform-express": "^11.1.0",
     "@prisma/adapter-pg": "7.8.0",
     "@prisma/client": "7.8.0",
+    "@remnawave/backend-contract": "3.4.11",
+    "grammy": "^1.40.0",
     "reflect-metadata": "^0.2.2",
     "rxjs": "^7.8.2"
   },
