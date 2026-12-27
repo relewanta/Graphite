@@ -25,11 +25,12 @@ function Key({ url }: { url: string }) {
 }
 
 export function TrialScreen({ initData }: { initData: string }) {
-  const { trial, activation, expired } = useTrial(initData);
+  const { trial, activation, expired, remaining } = useTrial(initData);
   const error = activation.error ?? trial.error;
   const state = trial.data?.access;
   const billing = trial.data?.billing;
-  const order = billing?.order;
+  const order = remaining > 0 ? billing?.order : null;
+  const countdown = `${Math.floor(remaining / 60)}:${String(remaining % 60).padStart(2, '0')}`;
 
   if (expired) return <p role="alert">Откройте Graphite заново из Telegram.</p>;
   if (trial.isPending) {
@@ -63,7 +64,7 @@ export function TrialScreen({ initData }: { initData: string }) {
       {billing && (
         <section aria-label="Оплата">
           <p>30 дней, до 3 устройств, безлимитный трафик. {priceFormat.format(billing.priceKopecks / 100)}</p>
-          {(!order || order.state === 'REVIEW') && (
+          {!order && (
             <button type="button" disabled={activation.isPending} onClick={() => activation.mutate({ type: 'renewal' })}>
               {state?.status === 'issued' || state?.status === 'expired' || state?.status === 'updating'
                 ? 'Продлить подписку' : 'Купить подписку'}
@@ -73,11 +74,11 @@ export function TrialScreen({ initData }: { initData: string }) {
             <>
               <p>Счёт на {priceFormat.format(order.amountKopecks / 100)}</p>
               {order.state === 'CREATING' && <p role="status">Создаём платёжную ссылку…</p>}
-              {order.state === 'CLOSING' && <p role="status">Закрываем счёт…</p>}
+              <p>Счёт действует ещё <time dateTime={`PT${remaining}S`}>{countdown}</time>.</p>
               {(order.state === 'UNKNOWN' || order.state === 'REVIEW') &&
                 <p role="status">Статус оплаты уточняется. Проверка продолжится автоматически.</p>}
               {order.state === 'WAITING' && (
-                <p>Ожидаем оплату{order.deadline ? ` до ${dateFormat.format(new Date(order.deadline))}` : ''}.</p>
+                <p>Ожидаем оплату.</p>
               )}
               {order.url && (
                 <a href={order.url} target="_blank" rel="noopener noreferrer">
@@ -88,11 +89,18 @@ export function TrialScreen({ initData }: { initData: string }) {
                 <button type="button" disabled={activation.isPending} onClick={() => activation.mutate({ type: 'check', id: order.id })}>
                   Проверить оплату
                 </button>
-                {order.canCancel && (
-                  <button type="button" disabled={activation.isPending} onClick={() => activation.mutate({ type: 'cancel', id: order.id })}>
-                    Отменить счёт
-                  </button>
-                )}
+              </p>
+              <p id="replacement-note">Если вы уже оплатили старый, дни всё равно зачислятся</p>
+              <p>
+                <button type="button" aria-describedby="replacement-note" disabled={activation.isPending}
+                  onClick={() => activation.mutate({ type: 'cancel', id: order.id })}>
+                  Отменить
+                </button>
+                {' '}
+                <button type="button" aria-describedby="replacement-note" disabled={activation.isPending}
+                  onClick={() => activation.mutate({ type: 'replace', id: order.id })}>
+                  Новый счёт
+                </button>
               </p>
             </>
           )}

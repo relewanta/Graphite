@@ -6,7 +6,8 @@ export class MiniappError extends Error {
   constructor(readonly status: number, check = false) {
     super(status === 401
       ? 'Откройте Graphite заново из Telegram.'
-      : check ? checkFailed : 'Не удалось обновить данные. Попробуйте ещё раз.');
+      : status === 429 ? 'За последний час уже создано пять счетов. Попробуйте позже.'
+        : check ? checkFailed : 'Не удалось обновить данные. Попробуйте ещё раз.');
   }
 }
 
@@ -84,7 +85,7 @@ export async function fetchStatus(initData: string): Promise<MiniappStatus> {
 }
 
 export function activateTrial(initData: string) {
-  return request(initData, '/trial', 'POST');
+  return request(initData, '/trial', 'POST').then(() => null);
 }
 
 export async function changeOrder(initData: string, action: OrderAction) {
@@ -92,4 +93,4 @@ export async function changeOrder(initData: string, action: OrderAction) {
   return order(await request(initData, path, 'POST', action.type === 'check'), action.type === 'check');
 }
 
-export type OrderAction = { type: 'renewal' } | { type: 'check' | 'cancel'; id: string };
+export type OrderAction = { type: 'renewal' } | { type: 'check' | 'cancel' | 'replace'; id: string };

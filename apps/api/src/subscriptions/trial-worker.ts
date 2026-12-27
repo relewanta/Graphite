@@ -1,5 +1,6 @@
 import { Logger } from '@nestjs/common';
 import { DatabaseService } from '../database.service.js';
+import type { Prisma } from '../generated/prisma/client.js';
 import { PanelTasks } from '../panel/panel-tasks.js';
 import { PanelError } from '../panel/remnawave.js';
 import type { PanelAccount, TrialPanel } from '../panel/remnawave.js';
@@ -14,6 +15,7 @@ export class TrialWorker {
     private readonly tasks: PanelTasks,
     private readonly trials: TrialsService,
     private readonly panel: TrialPanel,
+    private readonly reportPaidFailure?: (tx: Prisma.TransactionClient, userId: string, expiresAt: Date | null) => Promise<void>,
   ) {}
 
   async processNext(now = new Date()): Promise<boolean> {
@@ -36,7 +38,7 @@ export class TrialWorker {
 
       let account: PanelAccount | undefined;
       let outcome: 'DONE' | 'FAILED' | Date = 'FAILED';
-      const { paidUntil, panelUserId } = await this.trials.provisioningTarget(task.subscriptionId, tx);
+      const { paidUntil, panelUserId, expiresAt } = await this.trials.provisioningTarget(task.subscriptionId, tx);
       const paid = paidUntil !== null;
       if (paid || task.expiresAt > now) {
         try {
@@ -52,6 +54,9 @@ export class TrialWorker {
           if (paid || !(error instanceof PanelError) || error.retryable) {
             const delay = Math.min(5_000 * 2 ** (task.attempts - 1), 300_000);
             outcome = new Date(now.getTime() + delay);
+          }
+          if (paid && (task.attempts >= 3 || (error instanceof PanelError && !error.retryable))) {
+            await this.reportPaidFailure?.(tx, target.userId, expiresAt);
           }
           this.logger.warn(`Panel task ${task.id}: ${reason}`);
         }

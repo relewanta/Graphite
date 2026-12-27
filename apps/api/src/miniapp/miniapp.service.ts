@@ -29,10 +29,17 @@ export class MiniappService {
     return this.billing.start(userId, telegramId);
   }
 
-  async order(telegramId: number, id: string, action: 'recheck' | 'close') {
+  async replace(telegramId: number, id: string) {
     if (!this.billing) throw new NotFoundException();
     const userId = await this.users.findByTelegramId(telegramId);
-    return this.billing.check(userId, id, action);
+    if (!userId) throw new NotFoundException();
+    return this.billing.start(userId, telegramId, id);
+  }
+
+  async order(telegramId: number, id: string, action: 'check' | 'cancel') {
+    if (!this.billing) throw new NotFoundException();
+    const userId = await this.users.findByTelegramId(telegramId);
+    return action === 'cancel' ? this.billing.cancel(userId, id) : this.billing.check(userId, id);
   }
 
   async activate(telegramId: number) {

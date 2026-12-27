@@ -26,11 +26,13 @@ try {
 const database = new DatabaseService(databaseUrl);
 const tasks = new PanelTasks(database);
 const subscriptions = new TrialsService(database, tasks);
+const billingService = billingConfig ? new BillingService(database, subscriptions, billingConfig) : null;
 const worker = new TrialWorker(
   database, tasks, subscriptions, new RemnawaveClient(panel.baseUrl, panel.token),
+  billingService?.reportProvisioningFailure.bind(billingService),
 );
-const billing = billingConfig && telegram
-  ? new BillingWorker(database, new BillingService(database, subscriptions, billingConfig), telegram)
+const billing = billingService && telegram
+  ? new BillingWorker(database, billingService, telegram)
   : null;
 const shutdown = new AbortController();
 process.once('SIGINT', () => shutdown.abort());

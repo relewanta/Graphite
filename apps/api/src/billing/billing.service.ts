@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { NotFoundException, ServiceUnavailableException } from '@nestjs/common';
+import { HttpException, HttpStatus, NotFoundException, ServiceUnavailableException } from '@nestjs/common';
 import type { BillingOrder } from '@graphite/shared';
 import { DatabaseService } from '../database.service.js';
 import type { readBillingConfig } from '../env.js';
@@ -14,14 +14,18 @@ export const BILLING = Symbol('BILLING');
 export type BillingConfig = NonNullable<ReturnType<typeof readBillingConfig>>;
 export const CHECK_FAILED = 'Не удалось проверить оплату. Счёт не изменён — попробуйте ещё раз';
 
-const active: OrderState[] = ['CREATING', 'WAITING', 'CLOSING', 'UNKNOWN'];
 const checkIntervalMs = 30_000;
-const reviewIntervalMs = 300_000;
-const terminalIntervalMs = 86_400_000;
+const maxBackoffMs = 3_600_000;
 const firstRequestGraceMs = 15_000;
+const orderWindowMs = 3_600_000;
+const hourlyLimit = 5;
 type StoredOrder = Order & { payment: Payment | null };
 type Action = 'recheck' | 'close';
 type Outcome = { order: StoredOrder; unavailable?: boolean };
+
+function backoff(attempts: number): number {
+  return Math.min(checkIntervalMs * 2 ** Math.min(attempts, 7), maxBackoffMs);
+}
 
 function matchesLink(order: Order, link: PaymentLink): boolean {
   return link.orderId === order.id && link.payload === order.id &&
@@ -31,14 +35,13 @@ function matchesLink(order: Order, link: PaymentLink): boolean {
 }
 
 function describe(order: StoredOrder): BillingOrder {
-  const pending = order.payment?.status === 'PENDING';
-  const visible = order.state === 'WAITING' && !order.superseded && (!order.closeRequested || pending);
+  const open = !order.hiddenAt && order.linkExpiresAt > new Date();
   return {
     id: order.id, state: order.state, amountKopecks: order.amountKopecks,
-    url: visible && (pending || order.linkExpiresAt > new Date()) ? order.linkUrl : null,
-    deadline: (pending ? order.paymentDeadline : order.linkExpiresAt)?.toISOString() ?? null,
-    canCancel: visible && order.canCancel && !order.payment && order.linkExpiresAt > new Date(),
-    transactionPending: pending,
+    url: open && order.state === 'WAITING' ? order.linkUrl : null,
+    deadline: order.linkExpiresAt.toISOString(),
+    canCancel: open,
+    transactionPending: order.payment?.status === 'PENDING',
   };
 }
 
@@ -52,26 +55,31 @@ export class BillingService {
 
   async overview(userId: string | undefined) {
     const order = userId ? await this.database.client.order.findFirst({
-      where: { userId, state: { in: [...active, 'REVIEW'] } },
-      orderBy: [{ state: 'asc' }, { sequence: 'desc' }],
+      where: { userId, hiddenAt: null, linkExpiresAt: { gt: new Date() } },
       include: { payment: true },
     }) : null;
-    return { priceKopecks: this.config.priceKopecks, order: order ? describe(order) : null };
+    const visible = order ? await this.present(order) : null;
+    return { priceKopecks: this.config.priceKopecks, order: visible?.canCancel ? visible : null };
   }
 
-  async start(userId: string, telegramId: number): Promise<BillingOrder> {
-    const where = { userId, state: { in: active } };
-    const existing = await this.database.client.order.findFirst({ where, include: { payment: true } });
-    if (existing) return describe(existing);
+  async start(userId: string, telegramId: number, replaces?: string): Promise<BillingOrder> {
     const { order, created } = await this.database.client.$transaction(async (tx) => {
       await lockUser(tx, userId);
-      const current = await tx.order.findFirst({
-        where, include: { payment: true },
-      });
-      if (current) return { order: current, created: false };
+      if (replaces && !await tx.order.findFirst({ where: { id: replaces, userId }, select: { id: true } })) {
+        throw new NotFoundException();
+      }
+      const now = new Date();
+      const current = await tx.order.findFirst({ where: { userId, hiddenAt: null }, include: { payment: true } });
+      if (current && current.linkExpiresAt > now && current.id !== replaces) return { order: current, created: false };
+
+      const count = await tx.order.count({ where: { userId, createdAt: { gt: new Date(now.getTime() - orderWindowMs) } } });
+      if (count >= hourlyLimit) {
+        throw new HttpException('За последний час уже создано пять счетов. Попробуйте позже.', HttpStatus.TOO_MANY_REQUESTS);
+      }
+      if (current) await this.hide(tx, current, now);
 
       const id = randomUUID();
-      const linkExpiresAt = new Date(Date.now() + LINK_LIFETIME_MS);
+      const linkExpiresAt = new Date(now.getTime() + LINK_LIFETIME_MS);
       const amount = formatKopecks(this.config.priceKopecks);
       const requestBody = JSON.stringify({
         usageMode: 1, paymentMode: 1, paymentMethod: 2, currency: 'RUB',
@@ -82,22 +90,49 @@ export class BillingService {
         data: {
           id, userId, telegramId: BigInt(telegramId), amountKopecks: this.config.priceKopecks,
           days: PLAN_DAYS, devices: PLAN_DEVICES, mainSquadUuid: this.config.mainSquadUuid, trafficBytes: 0n,
-          idempotencyKey: randomUUID(), requestBody, linkExpiresAt,
+          idempotencyKey: randomUUID(), requestBody, linkExpiresAt, createdAt: now, nextCheckAt: now,
         },
         include: { payment: true },
       });
       return { order, created: true };
     }, { timeout: 55_000 });
-    return describe(created ? (await this.sync(order.id)).order : order);
+    return this.present(created ? (await this.sync(order.id)).order : order);
   }
 
-  async check(userId: string | undefined, id: string, action: Action): Promise<BillingOrder> {
+  async check(userId: string | undefined, id: string): Promise<BillingOrder> {
     if (!userId || !await this.database.client.order.findFirst({ where: { id, userId } })) {
       throw new NotFoundException();
     }
-    const result = await this.sync(id, action);
+    const result = await this.sync(id);
     if (result.unavailable) throw new ServiceUnavailableException(CHECK_FAILED);
-    return describe(result.order);
+    return this.present(result.order);
+  }
+
+  async cancel(userId: string | undefined, id: string): Promise<BillingOrder> {
+    if (!userId) throw new NotFoundException();
+    return this.database.client.$transaction(async (tx) => {
+      await lockUser(tx, userId);
+      const order = await tx.order.findFirst({ where: { id, userId }, include: { payment: true } });
+      if (!order) throw new NotFoundException();
+      return describe(await this.hide(tx, order, new Date()));
+    }, { timeout: 55_000 });
+  }
+
+  private async present(order: StoredOrder): Promise<BillingOrder> {
+    const result = describe(order);
+    if (result.url) {
+      // Record exposure before returning any payable URL, even if the response is lost.
+      const presented = await this.database.client.order.updateMany({
+        where: { id: order.id, hiddenAt: null, state: 'WAITING', linkExpiresAt: { gt: new Date() } },
+        data: { presentedAt: order.presentedAt ?? new Date() },
+      });
+      if (!presented.count) return { ...result, url: null, canCancel: false };
+    }
+    return result;
+  }
+
+  private hide(tx: Prisma.TransactionClient, order: StoredOrder, now: Date) {
+    return order.hiddenAt ? order : this.save(tx, order, { hiddenAt: now, nextCheckAt: now });
   }
 
   async operate(id: string, action: Action): Promise<{ state: OrderState; unavailable: boolean }> {
@@ -117,11 +152,11 @@ export class BillingService {
       select: { id: true },
     });
     if (!order) return false;
-    await this.sync(order.id);
+    await this.sync(order.id, 'recheck', undefined, now);
     return true;
   }
 
-  private async sync(id: string, action: Action = 'recheck', event?: BillingCallback): Promise<Outcome> {
+  private async sync(id: string, action: Action = 'recheck', event?: BillingCallback, dueAt?: Date): Promise<Outcome> {
     const db = this.database.client;
     const identity = await db.order.findUnique({ where: { id }, select: { userId: true } });
     if (!identity) throw new NotFoundException();
@@ -132,7 +167,7 @@ export class BillingService {
     const first = action === 'recheck' && !event && await db.$transaction(async (tx) => {
       await lockUser(tx, identity.userId);
       return (await tx.order.updateMany({
-        where: { id, state: 'CREATING', createStartedAt: null, linkExpiresAt: { gt: now } },
+        where: { id, state: 'CREATING', hiddenAt: null, createStartedAt: null, linkExpiresAt: { gt: now } },
         data: { createStartedAt: now, nextCheckAt: new Date(now.getTime() + firstRequestGraceMs) },
       })).count === 1;
     }, { timeout: 55_000 });
@@ -140,9 +175,10 @@ export class BillingService {
     return db.$transaction(async (tx) => {
       await lockUser(tx, identity.userId);
       const order = await tx.order.findUniqueOrThrow({ where: { id }, include: { payment: true } });
+      if (dueAt && !first && (!order.nextCheckAt || order.nextCheckAt > dueAt)) return { order };
       if (event) {
         const queued = await tx.billingCallback.findUnique({ where: { key: event.key } });
-        if (!queued?.nextCheckAt) return { order };
+        if (!queued?.nextCheckAt || queued.attempts !== event.attempts) return { order };
       }
       const result = await this.reconcile(tx, order, action, first, event);
       if (event) {
@@ -155,7 +191,10 @@ export class BillingService {
         const retry = result.unavailable || waitingForConfirmation || waitingForRefund;
         await tx.billingCallback.update({
           where: { key: event.key },
-          data: { nextCheckAt: retry ? new Date(Date.now() + checkIntervalMs) : null },
+          data: {
+            nextCheckAt: retry ? new Date(Date.now() + backoff(event.attempts)) : null,
+            attempts: { increment: 1 },
+          },
         });
       }
       return result;
@@ -166,29 +205,26 @@ export class BillingService {
     tx: Prisma.TransactionClient, order: StoredOrder, action: Action, first: boolean, event?: BillingCallback,
   ): Promise<Outcome> {
     const now = new Date();
-    const close = order.closeRequested || (action === 'close' && active.includes(order.state));
-    if (close && !order.closeRequested) {
-      order = await this.save(tx, order, {
-        closeRequested: true, canCancel: false,
-        state: order.state === 'WAITING' && !order.payment ? 'CLOSING' : order.state,
-      });
-    }
+    const expired = order.linkExpiresAt <= now;
+    if (action === 'close' || expired) order = await this.hide(tx, order, now);
+    const close = order.hiddenAt !== null;
     let linkId = order.linkId ?? event?.linkId ?? null;
+    let transactionSeen = !!(order.payment || event);
     try {
       if (!linkId) {
         if (order.state === 'CLOSED') return { order };
-        if ((close || now >= order.linkExpiresAt) && !order.createStartedAt) {
-          return { order: await this.save(tx, order, { state: 'CLOSED', nextCheckAt: null }) };
+        if (close) {
+          if (!order.createStartedAt || (expired && !order.presentedAt && !transactionSeen)) {
+            return this.finish(tx, order, 'CLOSED', now);
+          }
+          return { order: await this.save(tx, order, { nextCheckAt: order.linkExpiresAt }), unavailable: true };
         }
         const age = order.createStartedAt ? now.getTime() - order.createStartedAt.getTime() : Infinity;
-        if (close && first && age < firstRequestGraceMs) {
-          return { order: await this.save(tx, order, { state: 'CLOSED', nextCheckAt: null }) };
-        }
-        if (!first && age < firstRequestGraceMs) return { order, unavailable: close };
+        if (!first && age < firstRequestGraceMs) return { order, unavailable: true };
         const beforeExpiry = now.getTime() + 5_000 < order.linkExpiresAt.getTime();
         const retryAllowed = age + 5_000 < this.config.retryWindowMs;
         if (order.createBlocked || (!first && !retryAllowed) || !beforeExpiry) {
-          return this.uncertain(tx, order, 'Ответ о создании ссылки не получен. Нужна сверка с Platega.', now);
+          return this.uncertain(tx, order, now);
         }
         let created: PaymentLink;
         try {
@@ -204,22 +240,29 @@ export class BillingService {
           }
           throw error;
         }
-        if (!matchesLink(order, created)) throw new PlategaError('Параметры созданной ссылки расходятся с заказом', false, false, true);
+        await this.verifyLink(tx, order, created, created.id);
         linkId = created.id;
         order = await this.save(tx, order, { linkId, linkUrl: created.url });
         if (created.active && !close && !created.consumedTransactionId && !created.transactionsCount) {
-          return { order: await this.waitForPayment(tx, order, now, true) };
+          return { order: await this.schedule(tx, order, 'WAITING', now) };
         }
       }
 
       if (event && event.linkId !== linkId) {
-        return this.uncertain(tx, order, 'Callback ссылается на другую платёжную ссылку', now);
+        return this.uncertain(tx, order, now);
+      }
+
+      if (order.payment && (!event || event.paymentId === order.payment.id)) {
+        // The binding was already verified. An expired link can disappear while its transaction still settles.
+        return await this.reconcilePayment(tx, order, order.payment.id, now, event);
       }
 
       let link = await this.provider.getLink(linkId);
-      let paymentId = await this.linkPayment(order, link, linkId);
+      transactionSeen ||= !!(link.consumedTransactionId || link.transactionsCount);
+      let paymentId = await this.linkPayment(tx, order, link, linkId);
+      transactionSeen ||= !!paymentId;
       if (event && event.paymentId !== paymentId) {
-        return this.uncertain(tx, order, 'Транзакция из callback не найдена у платёжной ссылки', now);
+        return this.uncertain(tx, order, now);
       }
       if (!order.linkId) order = await this.save(tx, order, { linkId, linkUrl: link.url });
 
@@ -231,7 +274,9 @@ export class BillingService {
             if (!(error instanceof PlategaError) || !error.revisionConflict) throw error;
           }
           link = await this.provider.getLink(linkId);
-          paymentId = await this.linkPayment(order, link, linkId);
+          transactionSeen ||= !!(link.consumedTransactionId || link.transactionsCount);
+          paymentId = await this.linkPayment(tx, order, link, linkId);
+          transactionSeen ||= !!paymentId;
           if (paymentId || !link.active) break;
         }
       }
@@ -239,37 +284,34 @@ export class BillingService {
       if (paymentId) {
         return await this.reconcilePayment(tx, order, paymentId, now, event);
       }
-      if (!link.active) {
-        return { order: await this.save(tx, order, { state: 'CLOSED', canCancel: false, nextCheckAt: null }) };
-      }
-      if (link.expiresAt <= now) {
-        return this.uncertain(tx, order, 'Platega не подтвердила закрытие ссылки после истечения срока', now);
-      }
-      return { order: await this.waitForPayment(tx, order, now, !close) };
+      if (!link.active) return this.finish(tx, order, 'CLOSED', now);
+      return { order: await this.schedule(tx, order, close ? 'CLOSING' : 'WAITING', now) };
     } catch (error) {
       if (!(error instanceof PlategaError)) throw error;
-      const expired = (order.paymentDeadline ?? order.linkExpiresAt) <= now;
-      if (error.invalidData || !order.linkId || expired || !error.retryable) {
-        return this.uncertain(tx, order, error.message, now);
-      }
-      return {
-        order: await this.save(tx, order, { nextCheckAt: new Date(now.getTime() + checkIntervalMs) }),
-        unavailable: true,
-      };
+      if (expired && !order.presentedAt && !transactionSeen) return this.finish(tx, order, 'CLOSED', now);
+      console.warn(`Billing order ${order.id}: ${error.message}`);
+      return this.uncertain(tx, order, now);
     }
   }
 
-  private async linkPayment(order: StoredOrder, link: PaymentLink, linkId: string): Promise<string | null> {
-    if (link.id !== linkId || !matchesLink(order, link)) {
-      throw new PlategaError('Параметры платёжной ссылки расходятся с заказом', false, false, true);
+  private async verifyLink(tx: Prisma.TransactionClient, order: StoredOrder, link: PaymentLink, linkId: string) {
+    if (link.id === linkId && matchesLink(order, link)) return;
+    if (link.id === linkId && link.orderId === order.id && link.payload === order.id &&
+      (link.minAmount !== order.amountKopecks || link.maxAmount !== order.amountKopecks)) {
+      await this.notice(tx, order, 'amount_mismatch', 'Сумма ссылки Platega расходится с заказом');
     }
-    const items = await this.provider.transactions(linkId);
-    const listed = items[0];
+    throw new PlategaError('Параметры платёжной ссылки расходятся с заказом', false, false, true);
+  }
+
+  private async linkPayment(tx: Prisma.TransactionClient, order: StoredOrder, link: PaymentLink, linkId: string) {
+    await this.verifyLink(tx, order, link, linkId);
     const consumed = link.consumedTransactionId;
-    const id = consumed ?? listed?.id ?? null;
+    const items = consumed ? [] : await this.provider.transactions(linkId);
+    const listed = items[0];
+    const id = consumed ?? listed?.id ?? order.payment?.id ?? null;
     if (
       items.length > 1 || (link.transactionsCount ?? 0) > 1 ||
-      (listed && (listed.paymentLinkId !== linkId || (consumed && consumed !== listed.id))) ||
+      (listed && listed.paymentLinkId !== linkId) ||
       (!id && link.transactionsCount) || (order.payment && order.payment.id !== id)
     ) {
       throw new PlategaError('Данные о транзакции платёжной ссылки расходятся', false, false, true);
@@ -280,55 +322,37 @@ export class BillingService {
   private async reconcilePayment(
     tx: Prisma.TransactionClient, order: StoredOrder, id: string, now: Date, event?: BillingCallback,
   ): Promise<Outcome> {
+    const assigned = await tx.payment.findUnique({ where: { id } });
+    if (assigned && assigned.orderId !== order.id) return this.uncertain(tx, order, now);
+    if (!assigned) {
+      const inserted = await tx.payment.createMany({ data: { id, orderId: order.id, status: 'UNKNOWN' }, skipDuplicates: true });
+      if (!inserted.count) return this.uncertain(tx, order, now);
+      order = { ...order, payment: { id, orderId: order.id, status: 'UNKNOWN' } };
+    }
     const status = await this.provider.transaction(id);
     if (!this.matchesPayment(order, id, status)) {
-      return this.uncertain(tx, order, 'ID, сумма, валюта, payload или метод оплаты расходятся с заказом', now);
+      if (status.id === id && status.amountKopecks !== order.amountKopecks) {
+        await this.notice(tx, order, 'amount_mismatch', 'Сумма платежа Platega расходится с заказом');
+      } else if (status.id === id && status.status === 'CONFIRMED' && !order.appliedAt) {
+        await this.notice(tx, order, 'access_unissued', 'Платёж подтверждён, реквизиты не позволяют выдать доступ');
+      }
+      return this.uncertain(tx, order, now);
     }
-    const assigned = await tx.payment.findUnique({ where: { id } });
-    if (assigned && assigned.orderId !== order.id) {
-      return this.uncertain(tx, order, 'Транзакция уже привязана к другому заказу', now);
-    }
-    if (!assigned) {
-      const inserted = await tx.payment.createMany({ data: { id, orderId: order.id, status: status.status }, skipDuplicates: true });
-      if (!inserted.count) return this.uncertain(tx, order, 'Транзакция уже привязана к другому заказу', now);
-    } else {
-      await tx.payment.update({ where: { id }, data: { status: status.status } });
-    }
+    await tx.payment.update({ where: { id }, data: { status: status.status } });
 
-    if (status.status === 'CHARGEBACKED' || status.status === 'PARTIALLY_REFUNDED' || status.status === 'DISPUTED') {
+    if (status.status === 'CHARGEBACKED' || status.status === 'PARTIALLY_REFUNDED') {
       const kind = await this.refundNoticeKind(tx, event, status.status);
       await this.notice(tx, order, kind, `Platega подтвердила статус ${status.status}`);
       if (order.appliedAt || status.status === 'CHARGEBACKED') {
-        return { order: await this.save(tx, order, {
-          state: order.appliedAt ? 'PAID' : 'CLOSED', canCancel: false,
-          nextCheckAt: new Date(now.getTime() + terminalIntervalMs),
-        }) };
+        return this.finish(tx, order, order.appliedAt ? 'PAID' : 'CLOSED', now);
       }
-      return this.uncertain(tx, order, `Платёж до выдачи перешёл в ${status.status}`, now);
+      return this.uncertain(tx, order, now);
     }
-    if (order.appliedAt) {
-      if (status.status !== 'CONFIRMED') {
-        await this.notice(tx, order, 'after_application', `Статус после выдачи изменился на ${status.status}`);
-      }
-      return { order: await this.save(tx, order, { nextCheckAt: new Date(now.getTime() + terminalIntervalMs) }) };
-    }
+    if (order.appliedAt) return this.finish(tx, order, 'PAID', now);
     if (status.status === 'CONFIRMED') return this.apply(tx, order, now);
-    if (status.status === 'CANCELED') {
-      return { order: await this.save(tx, order, {
-        state: 'CLOSED', canCancel: false, nextCheckAt: new Date(now.getTime() + terminalIntervalMs),
-      }) };
-    }
-    if (status.status === 'PENDING') {
-      const observed = status.remainingMs === null ? null : new Date(now.getTime() + status.remainingMs);
-      const deadline = order.paymentDeadline && (!observed || order.paymentDeadline < observed)
-        ? order.paymentDeadline : observed;
-      order = await this.save(tx, order, { paymentDeadline: deadline, canCancel: false });
-      if ((deadline ?? order.linkExpiresAt) <= now || !active.includes(order.state)) {
-        return this.uncertain(tx, order, 'Транзакция остаётся PENDING, окончательный статус не подтверждён', now);
-      }
-      return { order: await this.waitForPayment(tx, order, now, false) };
-    }
-    return this.uncertain(tx, order, 'Platega вернула неизвестный статус транзакции', now);
+    if (status.status === 'CANCELED') return this.finish(tx, order, 'CLOSED', now);
+    if (status.status === 'PENDING') return { order: await this.schedule(tx, order, 'WAITING', now) };
+    return this.uncertain(tx, order, now);
   }
 
   private async refundNoticeKind(tx: Prisma.TransactionClient, event: BillingCallback | undefined, status: string) {
@@ -359,90 +383,59 @@ export class BillingService {
   }
 
   private async apply(tx: Prisma.TransactionClient, order: StoredOrder, now: Date): Promise<Outcome> {
-    const newerPaid = await tx.order.findFirst({
-      where: {
-        userId: order.userId, sequence: { gt: order.sequence },
-        OR: [{ appliedAt: { not: null } }, { payment: { status: 'CONFIRMED' } }],
-      },
-      select: { id: true },
-    });
-    if (order.superseded || newerPaid || order.days !== PLAN_DAYS ||
-      order.devices !== PLAN_DEVICES || order.trafficBytes !== 0n ||
-      order.mainSquadUuid !== this.config.mainSquadUuid) {
-      await this.notice(tx, order, 'extra_payment', 'Оплата подтверждена, требуется ручной разбор');
-      return { order: await this.save(tx, order, {
-        state: active.includes(order.state) ? 'UNKNOWN' : 'REVIEW',
-        canCancel: false, nextCheckAt: new Date(now.getTime() + reviewIntervalMs),
-      }) };
+    if (order.days !== PLAN_DAYS || order.devices !== PLAN_DEVICES || order.trafficBytes !== 0n) {
+      await this.notice(tx, order, 'access_unissued', 'Платёж подтверждён, условия заказа не позволяют выдать доступ');
+      return this.finish(tx, order, 'REVIEW', now);
     }
-
-    const newer = await tx.order.findFirst({
-      where: { userId: order.userId, sequence: { gt: order.sequence }, state: { in: active } },
-      include: { payment: true },
-    });
-    if (newer?.createStartedAt) {
-      if (!newer.linkId) return this.uncertain(tx, order, 'Исход создания более нового счёта неизвестен', now);
-      let status: PaymentStatus | null = null;
-      try {
-        const link = await this.provider.getLink(newer.linkId);
-        const id = await this.linkPayment(newer, link, newer.linkId);
-        if (id) {
-          status = await this.provider.transaction(id);
-          if (!this.matchesPayment(newer, id, status)) {
-            return this.uncertain(tx, order, 'Данные более нового платежа расходятся', now);
-          }
-        }
-      } catch (error) {
-        if (!(error instanceof PlategaError)) throw error;
-        return this.uncertain(tx, order, 'Не удалось проверить более новый счёт', now);
-      }
-      if (status && !['PENDING', 'CANCELED'].includes(status.status)) {
-        return this.uncertain(tx, order, 'Более новый платёж уже оплачен или требует разбора', now);
-      }
-    }
-
     const appliedAt = new Date();
-    await this.subscriptions.applyPayment(
+    const accessExpiresAt = await this.subscriptions.applyPayment(
       tx, order.userId, Number(order.telegramId), order.mainSquadUuid, appliedAt, order.days,
     );
-    if (newer && newer.amountKopecks === order.amountKopecks && newer.days === order.days &&
-      newer.devices === order.devices && newer.trafficBytes === order.trafficBytes &&
-      newer.mainSquadUuid === order.mainSquadUuid) {
-      await this.save(tx, newer, {
-        superseded: true, closeRequested: true, canCancel: false, state: 'CLOSING', nextCheckAt: appliedAt,
-      });
+    return this.finish(tx, order, 'PAID', appliedAt, { appliedAt, accessExpiresAt });
+  }
+
+  async reportProvisioningFailure(tx: Prisma.TransactionClient, userId: string, confirmedUntil: Date | null) {
+    const pending = await tx.order.findMany({
+      where: { userId, accessExpiresAt: confirmedUntil ? { gt: confirmedUntil } : { not: null } },
+    });
+    const orders = pending.length ? pending : await tx.order.findMany({
+      where: { userId, appliedAt: { not: null }, accessExpiresAt: null },
+      orderBy: { appliedAt: 'desc' },
+      take: 1,
+    });
+    for (const order of orders) {
+      await this.notice(tx, order, 'access_unissued', 'Оплата подтверждена, Remnawave пока не выдала доступ');
     }
+  }
+
+  private schedule(tx: Prisma.TransactionClient, order: StoredOrder, state: OrderState, now: Date) {
+    const interval = order.hiddenAt ? backoff(order.checkAttempts) : checkIntervalMs;
+    const due = now.getTime() + interval;
+    return this.save(tx, order, {
+      state,
+      nextCheckAt: new Date(order.hiddenAt ? due : Math.min(due, order.linkExpiresAt.getTime())),
+      checkAttempts: order.hiddenAt ? { increment: 1 } : 0,
+    });
+  }
+
+  private async uncertain(tx: Prisma.TransactionClient, order: StoredOrder, now: Date): Promise<Outcome> {
+    const state = order.state === 'PAID' || order.state === 'CLOSED' ? order.state : 'UNKNOWN';
+    return { order: await this.schedule(tx, order, state, now), unavailable: true };
+  }
+
+  private async finish(
+    tx: Prisma.TransactionClient, order: StoredOrder, state: OrderState, now: Date,
+    data: Prisma.OrderUpdateInput = {},
+  ): Promise<Outcome> {
     return { order: await this.save(tx, order, {
-      state: 'PAID', appliedAt, canCancel: false, nextCheckAt: new Date(appliedAt.getTime() + terminalIntervalMs),
+      state, hiddenAt: order.hiddenAt ?? now, nextCheckAt: null, ...data,
     }) };
   }
 
-  private waitForPayment(tx: Prisma.TransactionClient, order: StoredOrder, now: Date, canCancel: boolean) {
-    const closing = order.closeRequested && !order.payment;
-    return this.save(tx, order, {
-      state: closing ? 'CLOSING' : 'WAITING', canCancel: canCancel && !closing,
-      nextCheckAt: new Date(now.getTime() + checkIntervalMs),
-    });
-  }
-
-  private async uncertain(tx: Prisma.TransactionClient, order: StoredOrder, reason: string, now: Date): Promise<Outcome> {
-    await this.notice(tx, order, 'review', reason);
-    if (active.includes(order.state) && !order.superseded) {
-      await this.notice(tx, order, 'user_review', 'Статус оплаты уточняется. Проверка продолжится автоматически.', true);
-    }
-    const state = active.includes(order.state) ? 'UNKNOWN' : order.state;
-    return {
-      order: await this.save(tx, order, {
-        state, canCancel: false, nextCheckAt: new Date(now.getTime() + reviewIntervalMs),
-      }),
-      unavailable: true,
-    };
-  }
-
-  private async notice(tx: Prisma.TransactionClient, order: StoredOrder, kind: string, text: string, user = false) {
+  private async notice(tx: Prisma.TransactionClient, order: Order, kind: string, text: string) {
     await tx.billingNotice.createMany({
       data: {
-        orderId: order.id, kind, telegramId: user ? order.telegramId : BigInt(this.config.adminTelegramId),
+        orderId: order.id, kind, telegramId: BigInt(this.config.adminTelegramId),
         text: `${text}\nЗаказ ${order.id}`,
       },
       skipDuplicates: true,

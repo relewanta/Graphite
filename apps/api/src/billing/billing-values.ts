@@ -1,6 +1,6 @@
 export const PLAN_DAYS = 30;
 export const PLAN_DEVICES = 3;
-export const LINK_LIFETIME_MS = 15 * 60_000;
+export const LINK_LIFETIME_MS = 10 * 60_000;
 
 export function formatKopecks(kopecks: number): string {
   return `${Math.floor(kopecks / 100)}.${String(kopecks % 100).padStart(2, '0')}`;

@@ -22,13 +22,19 @@ export class MiniappController {
   @Post('orders/:id/check')
   @HttpCode(200)
   check(@Req() request: MiniappRequest, @Param('id', ParseUUIDPipe) id: string) {
-    return this.miniapp.order(request.telegramId, id.toLowerCase(), 'recheck');
+    return this.miniapp.order(request.telegramId, id.toLowerCase(), 'check');
   }
 
   @Post('orders/:id/cancel')
   @HttpCode(200)
   cancel(@Req() request: MiniappRequest, @Param('id', ParseUUIDPipe) id: string) {
-    return this.miniapp.order(request.telegramId, id.toLowerCase(), 'close');
+    return this.miniapp.order(request.telegramId, id.toLowerCase(), 'cancel');
+  }
+
+  @Post('orders/:id/replace')
+  @HttpCode(200)
+  replace(@Req() request: MiniappRequest, @Param('id', ParseUUIDPipe) id: string) {
+    return this.miniapp.replace(request.telegramId, id.toLowerCase());
   }
 
   @Post('trial')

@@ -1,4 +1,5 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
+import type { MiniappStatus } from '@graphite/shared';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { activateTrial, changeOrder, fetchStatus, MiniappError } from './trial-api';
 import type { OrderAction } from './trial-api';
@@ -27,6 +28,7 @@ export function useTrial(initData: string) {
       const access = state.data?.access;
       if (expired || unauthorized(state.error)) return false;
       if (state.data?.billing?.order || access?.status === 'pending' || access?.status === 'updating') return 2_000;
+      if (state.data?.billing) return 10_000;
       if (access?.status === 'issued' && Date.parse(access.expiresAt) > Date.now()) {
         return Math.max(1_000, Math.min(60_000, Date.parse(access.expiresAt) - Date.now()));
       }
@@ -37,7 +39,16 @@ export function useTrial(initData: string) {
     mutationFn: (action: OrderAction | { type: 'trial' }) => action.type === 'trial'
       ? activateTrial(initData)
       : changeOrder(initData, action),
-    onSuccess: () => client.invalidateQueries({ queryKey }, { cancelRefetch: true }),
+    onSuccess: async (order, action) => {
+      await client.cancelQueries({ queryKey });
+      if (order) {
+        client.setQueryData<MiniappStatus>(queryKey, (data) => {
+          if (!data?.billing || ((action.type === 'cancel' || action.type === 'check') && data.billing.order?.id !== order.id)) return data;
+          return { ...data, billing: { ...data.billing, order: order.canCancel ? order : null } };
+        });
+      }
+      await client.invalidateQueries({ queryKey });
+    },
     onError: (error) => {
       if (unauthorized(error)) {
         setExpired(true);
@@ -45,5 +56,19 @@ export function useTrial(initData: string) {
       }
     },
   });
-  return { trial, activation, expired };
+  const deadline = trial.data?.billing?.order?.deadline;
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    if (!deadline || expired) return;
+    const target = Date.parse(deadline);
+    const tick = () => {
+      setNow(Date.now());
+      if (Date.now() >= target) window.clearInterval(timer);
+    };
+    const timer = window.setInterval(tick, 250);
+    tick();
+    return () => window.clearInterval(timer);
+  }, [deadline, expired]);
+  const remaining = deadline ? Math.max(0, Math.ceil((Date.parse(deadline) - Math.max(now, Date.now())) / 1_000)) : 0;
+  return { trial, activation, expired, remaining };
 }

@@ -176,7 +176,7 @@ it('serializes concurrent starts, rejects foreign orders and returns 401 on expi
   expect(provider.createLink.mock.calls.length - before).toBe(1);
   const response: MiniappStatus = await (await request(100)).json();
   expect(response.billing?.order).toMatchObject({ id: a.id, canCancel: true, url: (await linkFor(a)).url });
-  for (const action of ['check', 'cancel']) {
+  for (const action of ['check', 'cancel', 'replace']) {
     expect((await request(101, `/orders/${a.id}/${action}`)).status).toBe(404);
     expect((await request(100, `/orders/${a.id}/${action}`, 1)).status).toBe(401);
   }
@@ -199,26 +199,43 @@ it('replays a timeout using the byte-identical persisted body and key', async ()
   expect((await linkFor(order)).orderId).toBe(order.id);
 });
 
-it('keeps abandoned PENDING blocked until confirmed CANCELED and then requires an explicit new start', async () => {
+it('expires the visible invoice after ten minutes and backs off while its old payment is PENDING', async () => {
   const order = await start(103);
+  const old = await database.client.order.findUniqueOrThrow({ where: { id: order.id } });
   const link = await linkFor(order);
   const payment = consume(link, 'PENDING');
-  const checked = await request(103, `/orders/${order.id}/check`);
-  expect(await checked.json()).toMatchObject({ state: 'WAITING', canCancel: false, url: link.url, transactionPending: true });
-  await database.client.order.update({ where: { id: order.id }, data: { paymentDeadline: new Date(0) } });
-  expect((await billing.operate(order.id, 'recheck')).state).toBe('UNKNOWN');
-  expect((await start(103)).id).toBe(order.id);
-  payment.status = 'CANCELED';
-  expect((await billing.operate(order.id, 'recheck')).state).toBe('CLOSED');
-  const stored = await database.client.order.findUniqueOrThrow({ where: { id: order.id } });
-  expect(await database.client.order.count({ where: { userId: stored.userId } })).toBe(1);
+  expect(Date.parse(order.deadline!) - old.createdAt.getTime()).toBe(600_000);
+  expect(order.deadline).toBe(link.expiresAt.toISOString());
+  expect(await (await request(103, `/orders/${order.id}/check`)).json())
+    .toMatchObject({ state: 'WAITING', canCancel: true, deadline: order.deadline, transactionPending: true });
+
+  const elapsed = new Date(Date.now() - 1_000);
+  link.expiresAt = elapsed;
+  await database.client.order.update({ where: { id: order.id }, data: { linkExpiresAt: elapsed } });
+  const overview: MiniappStatus = await (await request(103)).json();
+  expect(overview.billing?.order).toBeNull();
+
   const replacement = await start(103);
   expect(replacement.id).not.toBe(order.id);
   expect((await database.client.order.findUniqueOrThrow({ where: { id: replacement.id } })).idempotencyKey)
-    .not.toBe(stored.idempotencyKey);
+    .not.toBe(old.idempotencyKey);
+
+  const scheduled = async () => (await database.client.order.findUniqueOrThrow({ where: { id: order.id } })).nextCheckAt!;
+  const before = Date.now();
+  expect((await billing.operate(order.id, 'recheck')).state).toBe('WAITING');
+  const firstDelay = (await scheduled()).getTime() - before;
+  const again = Date.now();
+  expect((await billing.operate(order.id, 'recheck')).state).toBe('WAITING');
+  expect((await scheduled()).getTime() - again).toBeGreaterThan(firstDelay + 10_000);
+  expect(await database.client.billingNotice.count({ where: { orderId: order.id } })).toBe(0);
+  payment.status = 'CANCELED';
+  const linkReads = provider.getLink.mock.calls.length;
+  expect((await billing.operate(order.id, 'recheck')).state).toBe('CLOSED');
+  expect(provider.getLink.mock.calls.length).toBe(linkReads);
+  expect(await scheduled()).toBeNull();
 });
 
-it('re-reads a revision conflict and keeps the transaction created during cancellation', async () => {
+it('hides a canceled invoice immediately and re-reads a revision conflict in the background', async () => {
   const order = await start(104);
   const link = await linkFor(order);
   provider.deactivate.mockImplementationOnce(async (id, revision) => {
@@ -227,11 +244,15 @@ it('re-reads a revision conflict and keeps the transaction created during cancel
     consume(link, 'PENDING');
     throw new PlategaError('LINK_STATE_CHANGED', false, true);
   });
-  expect((await billing.operate(order.id, 'close')).state).toBe('WAITING');
-  expect((await start(104)).id).toBe(order.id);
-  const unused = await start(105);
-  expect((await billing.operate(unused.id, 'close')).state).toBe('CLOSED');
-  expect((await linkFor(unused)).active).toBe(false);
+  const calls = provider.deactivate.mock.calls.length;
+  expect((await request(104, `/orders/${order.id}/cancel`)).status).toBe(200);
+  expect((await (await request(104)).json()).billing.order).toBeNull();
+  expect(provider.deactivate.mock.calls.length).toBe(calls);
+  expect((await start(104)).id).not.toBe(order.id);
+  expect((await billing.operate(order.id, 'recheck')).state).toBe('WAITING');
+  expect(provider.deactivate.mock.calls.length).toBe(calls + 1);
+  expect(await database.client.payment.findUnique({ where: { orderId: order.id } }))
+    .toMatchObject({ status: 'PENDING' });
 });
 
 it('persists concurrent callbacks, provisions without trial after a restart and preserves access after refunds', async () => {
@@ -290,32 +311,26 @@ it('persists concurrent callbacks, provisions without trial after a restart and 
   expect(await database.client.panelTask.findUniqueOrThrow({ where: { id: task.id } })).toEqual(task);
 });
 
-it('applies a late confirmation once and keeps a superseded PENDING transaction under review', async () => {
-  const old = await start(107);
-  const link = await linkFor(old);
-  const payment = consume(link, 'CANCELED');
-  expect((await billing.operate(old.id, 'recheck')).state).toBe('CLOSED');
-  const newer = await start(107);
-  const newerLink = await linkFor(newer);
-  const pending = consume(newerLink, 'PENDING');
-  payment.status = 'CONFIRMED';
-  expect((await callback(link, payment)).status).toBe(200);
-  await processCallbacks(old.id);
-  expect(await database.client.order.findUniqueOrThrow({ where: { id: old.id } })).toMatchObject({ state: 'PAID' });
-  expect(await database.client.order.findUniqueOrThrow({ where: { id: newer.id } })).toMatchObject({
-    state: 'CLOSING', superseded: true,
-  });
-  const count = provider.deactivate.mock.calls.length;
-  expect((await billing.operate(newer.id, 'close')).state).toBe('WAITING');
-  expect(provider.deactivate.mock.calls.length).toBe(count);
-  pending.status = 'CONFIRMED';
-  expect((await billing.operate(newer.id, 'recheck')).state).toBe('UNKNOWN');
-  const stored = await database.client.order.findUniqueOrThrow({ where: { id: newer.id } });
-  expect(stored.appliedAt).toBeNull();
-  expect(await database.client.billingNotice.count({ where: { orderId: newer.id, kind: 'extra_payment' } })).toBe(1);
+it('alerts once for a confirmed payment when provisioning keeps failing while its task stays retryable', async () => {
+  const order = await start(115);
+  consume(await linkFor(order), 'CONFIRMED');
+  expect((await billing.operate(order.id, 'recheck')).state).toBe('PAID');
+  const worker = new TrialWorker(database, tasks, trials, {
+    findTrial: vi.fn(),
+    createTrial: vi.fn(),
+    provisionPaid: vi.fn().mockRejectedValue(new Error('Unavailable panel')),
+  }, billing.reportProvisioningFailure.bind(billing));
+
+  const now = Date.now();
+  for (const delay of [0, 6_000, 17_000, 38_000]) {
+    expect(await worker.processNext(new Date(now + delay))).toBe(true);
+  }
+  expect(await database.client.billingNotice.findMany({ where: { orderId: order.id } }))
+    .toMatchObject([{ kind: 'access_unissued', telegramId: 99n }]);
+  expect((await (await request(115)).json()).access).toEqual({ status: 'updating' });
 });
 
-it('keeps an unknown order locked when the operator runs close', async () => {
+it('has the operator report unknown settlement without keeping an invoice visible', async () => {
   provider.createLink.mockRejectedValueOnce(new PlategaError('IDEMPOTENCY_CONFLICT', false));
   const order = await start(108);
   expect(order.state).toBe('UNKNOWN');
@@ -333,10 +348,11 @@ it('keeps an unknown order locked when the operator runs close', async () => {
   expect(result.stdout).toContain('"state":"UNKNOWN"');
   expect(await database.client.billingAudit.findFirst({ where: { orderId: order.id, action: 'close' } }))
     .toMatchObject({ result: 'UNKNOWN:UNAVAILABLE' });
-  expect((await start(108)).id).toBe(order.id);
+  expect((await start(108)).id).not.toBe(order.id);
+  expect(await database.client.billingNotice.count({ where: { orderId: order.id } })).toBe(0);
 });
 
-it('rejects a confirmed payment with the wrong amount and leaves its order locked', async () => {
+it('does not apply a confirmed payment with the wrong amount and alerts the operator once', async () => {
   const order = await start(109);
   const payment = consume(await linkFor(order), 'CONFIRMED');
   payment.amountKopecks = 101;
@@ -348,43 +364,93 @@ it('rejects a confirmed payment with the wrong amount and leaves its order locke
   const result = await database.client.order.findUniqueOrThrow({ where: { id: order.id } });
   expect(result).toMatchObject({ state: 'UNKNOWN', appliedAt: null });
   expect(await database.client.subscription.findUnique({ where: { userId: result.userId } })).toBeNull();
-  expect((await start(109)).id).toBe(order.id);
+  await billing.operate(order.id, 'recheck');
+  expect(await database.client.billingNotice.findMany({ where: { orderId: order.id } }))
+    .toMatchObject([{ kind: 'amount_mismatch', telegramId: 99n }]);
 });
 
-it('queues the closure of a matching replacement that has no transaction after late confirmation', async () => {
+it('replaces an unused link once under concurrent requests and disables it in the background', async () => {
   const old = await start(110);
   const link = await linkFor(old);
-  const payment = consume(link, 'CANCELED');
+  const path = `/orders/${old.id}/replace`;
+  const requests = await Promise.all([request(110, path), request(110, path)]);
+  expect(requests.map((response) => response.status)).toEqual([200, 200]);
+  const [first, second]: BillingOrder[] = await Promise.all(requests.map((response) => response.json()));
+  expect(first.id).not.toBe(old.id);
+  expect(second.id).toBe(first.id);
+  expect(link.active).toBe(true);
   expect((await billing.operate(old.id, 'recheck')).state).toBe('CLOSED');
-  const replacement = await start(110);
-  const replacementLink = await linkFor(replacement);
-  payment.status = 'CONFIRMED';
-  expect((await callback(link, payment)).status).toBe(200);
-  await processCallbacks(old.id);
-  const paid = await database.client.order.findUniqueOrThrow({ where: { id: old.id } });
-  expect(paid.state).toBe('PAID');
-  const queued = await database.client.order.findUniqueOrThrow({ where: { id: replacement.id } });
-  expect(queued).toMatchObject({ state: 'CLOSING', superseded: true, closeRequested: true });
-  expect(queued.nextCheckAt).not.toBeNull();
-  expect((await billing.operate(replacement.id, 'recheck')).state).toBe('CLOSED');
-  expect(replacementLink.active).toBe(false);
+  expect(link.active).toBe(false);
+  expect((await start(110)).id).toBe(first.id);
 });
 
-it('routes late confirmation to the operator when a newer order was already paid', async () => {
-  const old = await start(111);
-  const link = await linkFor(old);
-  const payment = consume(link, 'CANCELED');
-  expect((await billing.operate(old.id, 'recheck')).state).toBe('CLOSED');
-  const newer = await start(111);
-  consume(await linkFor(newer), 'CONFIRMED');
-  expect((await billing.operate(newer.id, 'recheck')).state).toBe('PAID');
-  const applied = await database.client.order.findUniqueOrThrow({ where: { id: newer.id } });
-  const access = await database.client.subscription.findUniqueOrThrow({ where: { userId: applied.userId } });
-  payment.status = 'CONFIRMED';
-  expect((await callback(link, payment)).status).toBe(200);
-  await processCallbacks(old.id);
-  expect(await database.client.order.findUniqueOrThrow({ where: { id: old.id } }))
-    .toMatchObject({ state: 'REVIEW', appliedAt: null });
-  expect(await database.client.subscription.findUniqueOrThrow({ where: { id: access.id } })).toEqual(access);
-  expect(await database.client.billingNotice.count({ where: { orderId: old.id, kind: 'extra_payment' } })).toBe(1);
+it.each(['old-first', 'new-first', 'concurrent'])('credits both confirmed transactions exactly once (%s)', async (sequence) => {
+  const telegramId = sequence === 'old-first' ? 111 : sequence === 'new-first' ? 112 : 116;
+  const old = await start(telegramId);
+  const oldLink = await linkFor(old);
+  const oldPayment = consume(oldLink, 'PENDING');
+  const response = await request(telegramId, `/orders/${old.id}/replace`);
+  expect(response.status).toBe(200);
+  const newer: BillingOrder = await response.json();
+  const newerLink = await linkFor(newer);
+
+  const confirm = async (order: BillingOrder, link: PaymentLink, payment: PaymentStatus) => {
+    payment.status = 'CONFIRMED';
+    expect((await callback(link, payment)).status).toBe(200);
+    expect((await callback(link, payment)).status).toBe(200);
+    await processCallbacks(order.id);
+    return database.client.order.findUniqueOrThrow({ where: { id: order.id } });
+  };
+  if (sequence === 'old-first') {
+    await confirm(old, oldLink, oldPayment);
+    expect((await start(telegramId)).id).toBe(newer.id);
+    await confirm(newer, newerLink, consume(newerLink, 'PENDING'));
+  } else if (sequence === 'new-first') {
+    await confirm(newer, newerLink, consume(newerLink, 'PENDING'));
+    await confirm(old, oldLink, oldPayment);
+  } else {
+    await Promise.all([
+      confirm(old, oldLink, oldPayment),
+      confirm(newer, newerLink, consume(newerLink, 'PENDING')),
+    ]);
+  }
+  const applied = await database.client.order.findMany({
+    where: { id: { in: [old.id, newer.id] } }, orderBy: { appliedAt: 'asc' },
+  });
+  expect(applied.map((order) => order.state)).toEqual(['PAID', 'PAID']);
+  const access = await database.client.subscription.findUniqueOrThrow({ where: { userId: applied[0].userId } });
+  expect(access.paidUntil!.getTime()).toBe(applied[0].appliedAt!.getTime() + 60 * 86_400_000);
+  expect(await database.client.billingNotice.count({ where: { orderId: { in: [old.id, newer.id] } } })).toBe(0);
+});
+
+it('closes an expired invoice whose link was never presented after a lost response', async () => {
+  provider.createLink.mockRejectedValueOnce(new PlategaError('lost response', true));
+  const order = await start(113);
+  expect(order.url).toBeNull();
+  await database.client.order.update({
+    where: { id: order.id }, data: { linkExpiresAt: new Date(0) },
+  });
+  expect((await billing.operate(order.id, 'recheck')).state).toBe('CLOSED');
+  const closed = await database.client.order.findUniqueOrThrow({ where: { id: order.id } });
+  expect(closed.nextCheckAt).toBeNull();
+  expect(await database.client.billingNotice.count({ where: { orderId: order.id } })).toBe(0);
+});
+
+it('allows five new invoices per rolling hour and leaves the fifth visible when replacement hits the limit', async () => {
+  const first = await start(114);
+  let current = first;
+  for (let i = 0; i < 4; i++) {
+    const response = await request(114, `/orders/${current.id}/replace`);
+    expect(response.status).toBe(200);
+    current = await response.json();
+  }
+  const limit = await request(114, `/orders/${current.id}/replace`);
+  expect(limit.status).toBe(429);
+  expect((await start(114)).id).toBe(current.id);
+  await database.client.order.update({
+    where: { id: first.id }, data: { createdAt: new Date(Date.now() - 3_600_001) },
+  });
+  const next = await request(114, `/orders/${current.id}/replace`);
+  expect(next.status).toBe(200);
+  expect((await next.json()).id).not.toBe(current.id);
 });

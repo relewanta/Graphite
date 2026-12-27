@@ -45,7 +45,7 @@ export class TrialsService {
   provisioningTarget(subscriptionId: string, tx: Prisma.TransactionClient = this.database.client) {
     return tx.subscription.findUniqueOrThrow({
       where: { id: subscriptionId },
-      select: { userId: true, paidUntil: true, panelUserId: true },
+      select: { userId: true, paidUntil: true, panelUserId: true, expiresAt: true },
     });
   }
 
@@ -56,7 +56,7 @@ export class TrialsService {
     mainSquadUuid: string,
     now: Date,
     days: number,
-  ): Promise<void> {
+  ): Promise<Date> {
     const existing = await tx.subscription.findUnique({ where: { userId } });
     const paidUntil = paidExpiry(now, existing?.paidUntil ?? existing?.expiresAt ?? null, days);
     const subscription = await tx.subscription.upsert({
@@ -65,6 +65,7 @@ export class TrialsService {
       update: { paidUntil, state: 'PENDING' },
     });
     await this.tasks.enqueuePaid(tx, subscription.id, telegramId, mainSquadUuid, paidUntil, now);
+    return paidUntil;
   }
 
   async confirm(

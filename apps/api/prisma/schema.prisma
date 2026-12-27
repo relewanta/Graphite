@@ -103,6 +103,11 @@ model Order {
   canCancel       Boolean    @default(false) @map("can_cancel")
   closeRequested  Boolean    @default(false) @map("close_requested")
   superseded      Boolean    @default(false)
+  createdAt       DateTime   @default(now()) @map("created_at") @db.Timestamptz(3)
+  hiddenAt        DateTime?  @map("hidden_at") @db.Timestamptz(3)
+  presentedAt     DateTime?  @map("presented_at") @db.Timestamptz(3)
+  checkAttempts   Int        @default(0) @map("check_attempts")
+  accessExpiresAt DateTime?  @map("access_expires_at") @db.Timestamptz(3)
   appliedAt       DateTime?  @map("applied_at") @db.Timestamptz(3)
   nextCheckAt     DateTime?  @default(now()) @map("next_check_at") @db.Timestamptz(3)
   payment         Payment?
@@ -110,6 +115,7 @@ model Order {
   notices         BillingNotice[]
 
   @@index([userId, sequence])
+  @@index([userId, createdAt])
   @@index([nextCheckAt])
   @@map("orders")
 }
@@ -130,6 +136,7 @@ model BillingCallback {
   linkId      String?  @map("link_id") @db.Uuid
   paymentId   String   @map("payment_id") @db.Uuid
   body        Json
+  attempts    Int      @default(0)
   nextCheckAt DateTime? @default(now()) @map("next_check_at") @db.Timestamptz(3)
 
   @@index([nextCheckAt])
