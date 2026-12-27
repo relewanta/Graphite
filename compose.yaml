@@ -1,0 +1,44 @@
+x-workspace-image: &workspace-image
+  image: graphite-workspace:local
+  pull_policy: never
+
+services:
+  db:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_DB: graphite
+      POSTGRES_USER: graphite
+      # This development database is reachable only inside the Compose network.
+      POSTGRES_HOST_AUTH_METHOD: trust
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "graphite", "-d", "graphite"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+  api:
+    <<: *workspace-image
+    build: .
+    init: true
+    command: ["node", "apps/api/dist/main.js"]
+    environment:
+      DATABASE_URL: ${DATABASE_URL-postgresql://graphite@db:5432/graphite}
+    ports:
+      - "127.0.0.1:3000:3000"
+    depends_on:
+      db:
+        condition: service_healthy
+  miniapp:
+    <<: *workspace-image
+    command: ["pnpm", "--filter", "@graphite/miniapp", "dev"]
+    ports:
+      - "127.0.0.1:5173:5173"
+  admin:
+    <<: *workspace-image
+    command: ["pnpm", "--filter", "@graphite/admin", "dev"]
+    ports:
+      - "127.0.0.1:5174:5174"
+
+volumes:
+  postgres-data:

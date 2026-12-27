@@ -1,0 +1,25 @@
+{
+  "name": "graphite",
+  "private": true,
+  "packageManager": "pnpm@10.32.1",
+  "engines": {
+    "node": "24.x"
+  },
+  "scripts": {
+    "typecheck": "pnpm --filter @graphite/api db:generate && pnpm -r typecheck",
+    "lint": "eslint .",
+    "test": "pnpm --filter @graphite/api build && vitest run",
+    "db:validate": "pnpm --filter @graphite/api db:validate",
+    "db:migrate:dev": "pnpm --filter @graphite/api db:migrate:dev",
+    "db:migrate:deploy": "pnpm --filter @graphite/api db:migrate:deploy"
+  },
+  "devDependencies": {
+    "@eslint/js": "^10.0.0",
+    "@types/node": "^24.0.0",
+    "eslint": "^10.0.0",
+    "typescript": "~5.9.3",
+    "typescript-eslint": "^8.57.0",
+    "vite": "^8.0.0",
+    "vitest": "^5.1.0"
+  }
+}
