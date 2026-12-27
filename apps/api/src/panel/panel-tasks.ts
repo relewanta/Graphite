@@ -45,6 +45,13 @@ export class PanelTasks {
     });
   }
 
+  async refreshPaid(tx: Prisma.TransactionClient, subscriptionId: string, now: Date): Promise<void> {
+    await tx.panelTask.update({
+      where: { subscriptionId },
+      data: { state: 'PENDING', nextAttemptAt: now, attempts: 0 },
+    });
+  }
+
   async next(now: Date) {
     return this.database.client.panelTask.findFirst({
       where: { state: 'PENDING', nextAttemptAt: { lte: now } },

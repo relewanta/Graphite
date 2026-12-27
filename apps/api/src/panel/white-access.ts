@@ -60,6 +60,13 @@ export class WhiteAccess {
     return true;
   }
 
+  async devicesPending(subscriptionId: string, limit: number, resetRevision: number): Promise<boolean> {
+    const row = await this.database.client.whiteAccess.findUnique({
+      where: { subscriptionId }, select: { panelUserId: true, deviceLimit: true, deviceResetRevision: true },
+    });
+    return !!row?.panelUserId && (row.deviceLimit !== limit || row.deviceResetRevision !== resetRevision);
+  }
+
   async status(subscriptionId: string, now: Date): Promise<WhiteStatus> {
     const row = await this.database.client.whiteAccess.findUnique({ where: { subscriptionId } });
     if (!row) return { status: 'unissued' };
@@ -126,7 +133,12 @@ export class WhiteAccess {
         account = await panel.provisionWhite({
           username: username(task.subscriptionId), telegramId: task.telegramId, panelUserId: task.panelUserId,
           squadUuid, expiresAt: active.expiresAt, limitBytes: task.targetBytes,
+          ...(active.confirmedDeviceLimit !== 3 ? { deviceLimit: active.confirmedDeviceLimit } : {}),
         });
+        if (task.panelUserId !== null && task.deviceResetRevision < active.confirmedResetRevision) {
+          if (!panel.resetDevices) throw new Error('Remnawave device reset is unavailable.');
+          await panel.resetDevices(account.id);
+        }
       } catch (error) {
         const delay = Math.min(5_000 * 2 ** Math.min(task.attempts, 6), 300_000);
         await tx.whiteAccess.update({
@@ -143,6 +155,7 @@ export class WhiteAccess {
         where: candidate,
         data: {
           panelUserId: BigInt(account.id), subscriptionUrl: account.subscriptionUrl, expiresAt: active.expiresAt,
+          deviceLimit: active.confirmedDeviceLimit, deviceResetRevision: active.confirmedResetRevision,
           issuedAt: now, revision: { increment: 1 }, nextAttemptAt: null, attempts: 0,
         },
       });

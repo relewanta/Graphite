@@ -1,7 +1,7 @@
 import contract from '@remnawave/backend-contract';
 import type { ClaimedTrial } from './panel-tasks.js';
 
-const { CreateUserCommand, DisableUserCommand, ERRORS, GetUserByUsernameCommand, UpdateUserCommand } = contract;
+const { CreateUserCommand, DeleteAllUserHwidDevicesCommand, DisableUserCommand, ERRORS, GetUserByUsernameCommand, UpdateUserCommand } = contract;
 const DEVICE_LIMIT = 3;
 const TRAFFIC_LIMIT_BYTES = 0;
 
@@ -18,17 +18,20 @@ export interface WhiteTarget extends AccountIdentity {
   expiresAt: Date;
   limitBytes: bigint;
   panelUserId: bigint | null;
+  deviceLimit?: number;
 }
 
 export interface WhitePanel {
   provisionWhite(target: WhiteTarget): Promise<PanelAccount>;
+  resetDevices?(id: number): Promise<void>;
   whiteTraffic(identity: AccountIdentity, id: bigint): Promise<{ limitBytes: number; usedBytes: number }>;
 }
 
 export interface TrialPanel {
   findTrial(trial: ClaimedTrial): Promise<PanelAccount | null>;
   createTrial(trial: ClaimedTrial): Promise<PanelAccount>;
-  provisionPaid?(task: ClaimedTrial, panelUserId: bigint | null): Promise<PanelAccount>;
+  provisionPaid?(task: ClaimedTrial, panelUserId: bigint | null, deviceLimit?: number): Promise<PanelAccount>;
+  resetDevices?(id: number): Promise<void>;
 }
 
 interface PanelEndpoint {
@@ -106,12 +109,13 @@ export class RemnawaveClient implements TrialPanel, WhitePanel {
     return { endpoint, account: result.data.response };
   }
 
-  async provisionPaid(task: ClaimedTrial, panelUserId: bigint | null): Promise<PanelAccount> {
+  async provisionPaid(task: ClaimedTrial, panelUserId: bigint | null, deviceLimit = DEVICE_LIMIT): Promise<PanelAccount> {
     const existingId = panelUserId === null ? (await this.lookup(task, false))?.id : Number(panelUserId);
-    if (existingId === undefined) return this.createTrial(task);
-
-    const updated = await this.updateUser(existingId, this.accountTerms(task));
-    return this.checkAccount(updated.endpoint, updated.account, task);
+    const terms = this.accountTerms(task, deviceLimit);
+    const result = existingId === undefined
+      ? await this.createUser(task, terms)
+      : await this.updateUser(existingId, terms);
+    return this.checkAccount(result.endpoint, result.account, task, true, deviceLimit);
   }
 
   private async updateUser(existingId: number, patch: {
@@ -136,20 +140,20 @@ export class RemnawaveClient implements TrialPanel, WhitePanel {
     return { endpoint, account: result.data.response };
   }
 
-  private accountTerms(task: Pick<ClaimedTrial, 'expiresAt' | 'mainSquadUuid'>) {
+  private accountTerms(task: Pick<ClaimedTrial, 'expiresAt' | 'mainSquadUuid'>, deviceLimit = DEVICE_LIMIT) {
     return {
       status: 'ACTIVE' as const,
       expireAt: task.expiresAt.toISOString(),
       trafficLimitBytes: TRAFFIC_LIMIT_BYTES,
       trafficLimitStrategy: 'NO_RESET' as const,
-      hwidDeviceLimit: DEVICE_LIMIT,
+      hwidDeviceLimit: deviceLimit,
       activeInternalSquads: [task.mainSquadUuid],
     };
   }
 
   async provisionWhite(target: WhiteTarget): Promise<PanelAccount> {
     const terms = {
-      ...this.accountTerms({ expiresAt: target.expiresAt, mainSquadUuid: target.squadUuid }),
+      ...this.accountTerms({ expiresAt: target.expiresAt, mainSquadUuid: target.squadUuid }, target.deviceLimit),
       trafficLimitBytes: Number(target.limitBytes),
     };
     if (!Number.isSafeInteger(terms.trafficLimitBytes) || terms.trafficLimitBytes <= 0) {
@@ -197,6 +201,20 @@ export class RemnawaveClient implements TrialPanel, WhitePanel {
     return this.checkWhite(updated.endpoint, updated.account, target);
   }
 
+  async resetDevices(id: number): Promise<void> {
+    const endpoint: PanelEndpoint = { method: 'POST', path: DeleteAllUserHwidDevicesCommand.url };
+    const body = { userId: id };
+    if (!DeleteAllUserHwidDevicesCommand.RequestBodySchema.safeParse(body).success) {
+      throw new PanelError(endpoint, 'Invalid Remnawave device reset payload.', false);
+    }
+    const response = await this.request(endpoint, body);
+    if (response.status !== 200) throw this.httpError(endpoint, response.status);
+    const result = DeleteAllUserHwidDevicesCommand.ResponseSchema.safeParse(await this.json(endpoint, response));
+    if (!result.success || result.data.response.total !== 0 || result.data.response.devices.length !== 0) {
+      throw new PanelError(endpoint, 'Unexpected Remnawave device reset response.', true);
+    }
+  }
+
   async whiteTraffic(identity: AccountIdentity, id: bigint) {
     const found = await this.findUser(identity.username, 1_500);
     if (!found) throw new PanelError({ method: 'GET', path: GetUserByUsernameCommand.url(identity.username) },
@@ -218,7 +236,7 @@ export class RemnawaveClient implements TrialPanel, WhitePanel {
   private matchesWhite(account: RemnawaveUser, target: WhiteTarget) {
     return account.expireAt.getTime() === target.expiresAt.getTime() &&
       account.trafficLimitBytes === Number(target.limitBytes) && account.trafficLimitStrategy === 'NO_RESET' &&
-      account.hwidDeviceLimit === DEVICE_LIMIT && account.activeInternalSquads.length === 1 &&
+      account.hwidDeviceLimit === (target.deviceLimit ?? DEVICE_LIMIT) && account.activeInternalSquads.length === 1 &&
       account.activeInternalSquads[0].uuid.toLowerCase() === target.squadUuid;
   }
 
@@ -236,9 +254,10 @@ export class RemnawaveClient implements TrialPanel, WhitePanel {
     account: ReturnType<typeof CreateUserCommand.ResponseSchema.parse>['response'],
     trial: ClaimedTrial,
     matchTerms = true,
+    deviceLimit = DEVICE_LIMIT,
   ): PanelAccount {
     if (matchTerms && (account.status !== 'ACTIVE' || account.expireAt.getTime() !== trial.expiresAt.getTime() ||
-      account.hwidDeviceLimit !== DEVICE_LIMIT || account.trafficLimitBytes !== TRAFFIC_LIMIT_BYTES ||
+      account.hwidDeviceLimit !== deviceLimit || account.trafficLimitBytes !== TRAFFIC_LIMIT_BYTES ||
       account.trafficLimitStrategy !== 'NO_RESET' || account.activeInternalSquads.length !== 1 ||
       account.activeInternalSquads[0].uuid.toLowerCase() !== trial.mainSquadUuid)) {
       throw new PanelError(endpoint, 'Remnawave user does not match the reserved account.', false);

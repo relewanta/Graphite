@@ -7,7 +7,10 @@ import type { BillingCallback, Order, OrderKind, OrderState, Payment, Prisma } f
 import { WhiteAccess } from '../panel/white-access.js';
 import { TrialsService } from '../subscriptions/trials.service.js';
 import { lockUser } from '../users/users.service.js';
-import { formatKopecks, LINK_LIFETIME_MS, PLAN_DAYS, PLAN_DEVICES } from './billing-values.js';
+import {
+  daysForPayment, deviceFulfillment, devicePurchasePrice, formatKopecks,
+  LINK_LIFETIME_MS, MAX_DEVICES, PLAN_DAYS, PLAN_DEVICES, renewalPrice,
+} from './billing-values.js';
 import { PlategaClient, PlategaError } from './platega.js';
 import type { PaymentLink, PaymentStatus, Platega } from './platega.js';
 
@@ -65,16 +68,42 @@ export class BillingService {
       include: { payment: true },
     }) : null;
     const visible = order ? await this.present(order) : null;
-    return { priceKopecks: this.config.priceKopecks, order: visible?.canCancel ? visible : null };
+    const now = new Date();
+    const terms = await this.subscriptions.deviceTerms(userId, now);
+    const renewalDevices = terms.nextLimit - terms.toRemove;
+    const { devicePriceKopecks } = this.config;
+    const remainingMs = terms.paidUntil ? terms.paidUntil.getTime() - now.getTime() : 0;
+    const offers = terms.activePaid
+      ? Array.from({ length: MAX_DEVICES - terms.limit }, (_, index) => {
+        const quantity = index + 1;
+        return {
+          quantity,
+          amountKopecks: devicePurchasePrice(devicePriceKopecks, quantity, remainingMs),
+          renewalKopecks: this.renewalPrice(renewalDevices + quantity),
+        };
+      }).filter(({ amountKopecks }) => amountKopecks <= 2_147_483_647)
+      : [];
+    const updating = remainingMs > 0 && (terms.updating || !!(terms.subscriptionId &&
+      await this.white.devicesPending(terms.subscriptionId, terms.limit, terms.resetRevision)));
+    return {
+      priceKopecks: this.renewalPrice(renewalDevices), order: visible?.canCancel ? visible : null,
+      devices: {
+        limit: terms.limit, renewalDevices, offers,
+        nextLimit: terms.nextLimit, canReduce: terms.paidUntil !== null && terms.nextLimit > PLAN_DEVICES,
+        requestedLimit: terms.toRemove ? renewalDevices : null,
+        scheduled: terms.scheduled ? { limit: terms.scheduled.limit, startsAt: terms.scheduled.startsAt.toISOString() } : null,
+        updating,
+      },
+    };
   }
 
   async start(
-    userId: string, telegramId: number, replaces?: string, kind: OrderKind = 'SUBSCRIPTION',
+    userId: string, telegramId: number, replaces?: string, kind: OrderKind = 'SUBSCRIPTION', quantity?: number,
   ): Promise<BillingOrder> {
     const { order, created } = await this.database.client.$transaction(async (tx) => {
       await lockUser(tx, userId);
       const replaced = replaces
-        ? await tx.order.findFirst({ where: { id: replaces, userId }, select: { kind: true } })
+        ? await tx.order.findFirst({ where: { id: replaces, userId }, select: { kind: true, devices: true } })
         : null;
       if (replaces && !replaced) throw new NotFoundException();
       const orderKind = replaced?.kind ?? kind;
@@ -90,6 +119,29 @@ export class BillingService {
         }
       }
 
+      const terms = await this.subscriptions.deviceTerms(userId, now, tx);
+      let devices = PLAN_DEVICES;
+      let days = 0;
+      let amountKopecks = whitePackage?.priceKopecks ?? this.config.priceKopecks;
+      let deviceTermEndsAt: Date | null = null;
+      let reductionVersion: number | null = null;
+      if (orderKind === 'DEVICE_ADDON') {
+        devices = replaced?.devices ?? quantity ?? 0;
+        if (!terms.activePaid || !terms.paidUntil || !Number.isInteger(devices)
+            || devices < 1 || devices > MAX_DEVICES - terms.limit) {
+          throw new ConflictException('Для докупки нужна активная платная подписка. Всего можно подключить до 10 устройств.');
+        }
+        deviceTermEndsAt = terms.paidUntil;
+        amountKopecks = devicePurchasePrice(this.config.devicePriceKopecks, devices, deviceTermEndsAt.getTime() - now.getTime());
+        if (amountKopecks > 2_147_483_647) throw new ConflictException('Сумма превышает лимит счёта.');
+      }
+      if (orderKind === 'SUBSCRIPTION') {
+        devices = terms.nextLimit - terms.toRemove;
+        days = PLAN_DAYS;
+        amountKopecks = this.renewalPrice(devices);
+        reductionVersion = terms.toRemove ? terms.reductionVersion : null;
+      }
+
       const count = await tx.order.count({ where: { userId, createdAt: { gt: new Date(now.getTime() - orderWindowMs) } } });
       if (count >= hourlyLimit) {
         throw new HttpException('За последний час уже создано пять счетов. Попробуйте позже.', HttpStatus.TOO_MANY_REQUESTS);
@@ -98,7 +150,6 @@ export class BillingService {
 
       const id = randomUUID();
       const linkExpiresAt = new Date(now.getTime() + LINK_LIFETIME_MS);
-      const amountKopecks = whitePackage?.priceKopecks ?? this.config.priceKopecks;
       const amount = formatKopecks(amountKopecks);
       const requestBody = JSON.stringify({
         usageMode: 1, paymentMode: 1, paymentMethod: 2, currency: 'RUB',
@@ -108,7 +159,8 @@ export class BillingService {
       const order = await tx.order.create({
         data: {
           id, userId, telegramId: BigInt(telegramId), amountKopecks, kind: orderKind,
-          days: whitePackage ? 0 : PLAN_DAYS, devices: PLAN_DEVICES, mainSquadUuid: this.config.mainSquadUuid,
+          days, devices, mainSquadUuid: this.config.mainSquadUuid,
+          deviceBaseline: orderKind === 'SUBSCRIPTION' ? terms.limit : null, deviceTermEndsAt, reductionVersion,
           trafficBytes: BigInt(whitePackage?.bytes ?? 0),
           idempotencyKey: randomUUID(), requestBody, linkExpiresAt, createdAt: now, nextCheckAt: now,
         },
@@ -410,14 +462,47 @@ export class BillingService {
           await this.white.addPackage(tx, subscription.id, order.telegramId, order.trafficBytes, appliedAt)) {
         return this.finish(tx, order, 'PAID', appliedAt, { appliedAt });
       }
-    } else if (order.days === PLAN_DAYS && order.devices === PLAN_DEVICES && order.trafficBytes === 0n) {
-      const accessExpiresAt = await this.subscriptions.applyPayment(
-        tx, order.userId, Number(order.telegramId), order.mainSquadUuid, appliedAt, order.days,
+    }
+    if (order.kind === 'DEVICE_ADDON' && order.days === 0 && order.trafficBytes === 0n && order.deviceTermEndsAt &&
+        order.devices >= 1 && order.devices <= MAX_DEVICES - PLAN_DEVICES &&
+        await this.subscriptions.subscriptionId(tx, order.userId)) {
+      await this.subscriptions.applyDueDeviceChanges(tx, order.userId, appliedAt);
+      const terms = await this.subscriptions.deviceTerms(order.userId, appliedAt, tx);
+      const { added, remainder } = deviceFulfillment(
+        order.devices, terms.limit, order.amountKopecks, order.deviceTermEndsAt > appliedAt,
       );
+      if (added) await this.subscriptions.addDevices(tx, order.userId, added, appliedAt);
+      const days = daysForPayment(remainder, this.renewalPrice(terms.limit + added));
+      const accessExpiresAt = days ? await this.extend(tx, order, appliedAt, days) : undefined;
+      return this.finish(tx, order, 'PAID', appliedAt, { appliedAt, accessExpiresAt });
+    }
+    if (order.kind === 'SUBSCRIPTION' && order.days === PLAN_DAYS && order.trafficBytes === 0n &&
+        order.devices >= PLAN_DEVICES && order.devices <= MAX_DEVICES) {
+      await this.subscriptions.applyDueDeviceChanges(tx, order.userId, appliedAt);
+      const terms = await this.subscriptions.deviceTerms(order.userId, appliedAt, tx);
+      const reduction = order.reductionVersion !== null && terms.toRemove > 0 &&
+        terms.reductionVersion === order.reductionVersion;
+      const expected = terms.nextLimit - (reduction ? terms.toRemove : 0);
+      const match = (order.deviceBaseline ?? PLAN_DEVICES) === terms.limit && order.devices === expected &&
+        (order.reductionVersion === null || reduction);
+      if (match && reduction) await this.subscriptions.scheduleReduction(tx, order.userId, expected, appliedAt);
+      const days = match ? PLAN_DAYS : daysForPayment(order.amountKopecks, this.renewalPrice(terms.limit));
+      const accessExpiresAt = await this.extend(tx, order, appliedAt, days);
+      if (match && reduction) await this.subscriptions.applyDueDeviceChanges(tx, order.userId, appliedAt);
       return this.finish(tx, order, 'PAID', appliedAt, { appliedAt, accessExpiresAt });
     }
     await this.notice(tx, order, 'access_unissued', 'Платёж подтверждён, условия заказа не позволяют выдать доступ');
     return this.finish(tx, order, 'REVIEW', now);
+  }
+
+  private renewalPrice(devices: number) {
+    return renewalPrice(this.config.priceKopecks, this.config.devicePriceKopecks, devices);
+  }
+
+  private extend(tx: Prisma.TransactionClient, order: StoredOrder, appliedAt: Date, days: number) {
+    return this.subscriptions.applyPayment(
+      tx, order.userId, Number(order.telegramId), order.mainSquadUuid, appliedAt, days,
+    );
   }
 
   async reportProvisioningFailure(tx: Prisma.TransactionClient, userId: string, confirmedUntil: Date | null) {
@@ -425,7 +510,7 @@ export class BillingService {
       where: { userId, accessExpiresAt: confirmedUntil ? { gt: confirmedUntil } : { not: null } },
     });
     const orders = pending.length ? pending : await tx.order.findMany({
-      where: { userId, kind: 'SUBSCRIPTION', appliedAt: { not: null }, accessExpiresAt: null },
+      where: { userId, kind: { in: ['SUBSCRIPTION', 'DEVICE_ADDON'] }, appliedAt: { not: null }, accessExpiresAt: null },
       orderBy: { appliedAt: 'desc' },
       take: 1,
     });
@@ -436,10 +521,13 @@ export class BillingService {
 
   async reportWhiteFailure(tx: Prisma.TransactionClient, userId: string, issuedAt: Date | null) {
     const orders = await tx.order.findMany({
-      where: { userId, kind: 'TRAFFIC_PACKAGE', appliedAt: issuedAt ? { gte: issuedAt } : { not: null } },
+      where: { userId, kind: { in: ['TRAFFIC_PACKAGE', 'DEVICE_ADDON'] }, appliedAt: issuedAt ? { gte: issuedAt } : { not: null } },
     });
     for (const order of orders) {
-      await this.notice(tx, order, 'access_unissued', 'Оплата подтверждена, Remnawave пока не выдала пакет трафика');
+      const message = order.kind === 'DEVICE_ADDON'
+        ? 'Оплата подтверждена, Remnawave пока не обновила лимит белого аккаунта'
+        : 'Оплата подтверждена, Remnawave пока не выдала пакет трафика';
+      await this.notice(tx, order, 'access_unissued', message);
     }
   }
 

@@ -87,6 +87,11 @@ export function readBillingConfig(env: NodeJS.ProcessEnv) {
   if (enabled === 'false') return null;
   if (enabled !== 'true') throw new Error('BILLING_ENABLED must be true or false.');
   const whiteSquadUuid = readWhiteSquadUuid(env);
+  const priceKopecks = positiveInteger(env, 'PLAN_PRICE_KOPECKS', 2_147_483_647);
+  const devicePriceKopecks = positiveInteger(env, 'DEVICE_PRICE_KOPECKS', 306_783_378);
+  if (priceKopecks + 7 * devicePriceKopecks > 2_147_483_647) {
+    throw new Error('PLAN_PRICE_KOPECKS and DEVICE_PRICE_KOPECKS exceed the maximum renewal amount.');
+  }
   return {
     ...(whiteSquadUuid ? { whitePackage: {
       bytes: positiveInteger(env, 'WHITE_TRAFFIC_PACKAGE_BYTES', Number.MAX_SAFE_INTEGER - 1_073_741_824),
@@ -95,7 +100,7 @@ export function readBillingConfig(env: NodeJS.ProcessEnv) {
     baseUrl: env.PLATEGA_BASE_URL ? httpsOrigin(env, 'PLATEGA_BASE_URL') : 'https://api.payplatform.cc',
     merchantId: required(env, 'PLATEGA_MERCHANT_ID'),
     secret: required(env, 'PLATEGA_SECRET'),
-    priceKopecks: positiveInteger(env, 'PLAN_PRICE_KOPECKS', 2_147_483_647),
+    priceKopecks, devicePriceKopecks,
     adminTelegramId: positiveInteger(env, 'BILLING_ADMIN_TELEGRAM_ID'),
     retryWindowMs: env.PLATEGA_IDEMPOTENCY_WINDOW_SECONDS
       ? 1_000 * positiveInteger(env, 'PLATEGA_IDEMPOTENCY_WINDOW_SECONDS', 86_400 * 365)

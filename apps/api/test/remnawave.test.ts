@@ -202,3 +202,20 @@ it('keeps white access disabled when a top-up still falls below the observed usa
     status: 'DISABLED', trafficLimitBytes: Number(limitBytes), hwidDeviceLimit: 3,
   });
 });
+
+it('sets purchased HWID limits and resets bindings by numeric account ID', async () => {
+  const fetcher = vi.fn<typeof fetch>()
+    .mockResolvedValueOnce(Response.json({ response: { ...account, hwidDeviceLimit: 5 } }))
+    .mockResolvedValueOnce(Response.json({ response: { ...whiteAccount, hwidDeviceLimit: 5 } }))
+    .mockResolvedValueOnce(Response.json({ response: { total: 0, devices: [] } }));
+  const client = new RemnawaveClient('https://panel.example.test', 'fixture-token', fetcher);
+
+  await expect(client.provisionPaid(trial, 42n, 5)).resolves.toEqual({ id: 42, subscriptionUrl });
+  expect(JSON.parse(String(fetcher.mock.calls[0][1]?.body))).toMatchObject({ hwidDeviceLimit: 5 });
+  await expect(client.provisionWhite({ ...white, panelUserId: 42n, deviceLimit: 5 })).resolves.toEqual({ id: 42, subscriptionUrl });
+  await client.resetDevices(42);
+  const [url, options] = fetcher.mock.calls[2];
+  expect(String(url)).toBe('https://panel.example.test/api/hwid/devices/delete-all');
+  expect(options?.method).toBe('POST');
+  expect(JSON.parse(String(options?.body))).toEqual({ userId: 42 });
+});

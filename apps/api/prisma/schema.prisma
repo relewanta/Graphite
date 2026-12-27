@@ -52,8 +52,26 @@ model Subscription {
   task               PanelTask?
   whiteAccess        WhiteAccess?
   reminders          SubscriptionReminder[]
+  deviceLimit        Int        @default(3) @map("device_limit")
+  confirmedDeviceLimit Int      @default(3) @map("confirmed_device_limit")
+  deviceResetRevision Int       @default(0) @map("device_reset_revision")
+  confirmedResetRevision Int    @default(0) @map("confirmed_reset_revision")
+  devicesToRemove    Int        @default(0) @map("devices_to_remove")
+  reductionVersion   Int        @default(0) @map("reduction_version")
+  deviceChanges      DeviceChange[]
 
   @@map("subscriptions")
+}
+
+model DeviceChange {
+  subscriptionId String       @map("subscription_id") @db.Uuid
+  subscription   Subscription @relation(fields: [subscriptionId], references: [id])
+  effectiveAt    DateTime     @map("effective_at") @db.Timestamptz(3)
+  deviceLimit    Int          @map("device_limit")
+
+  @@id([subscriptionId, effectiveAt])
+  @@index([effectiveAt])
+  @@map("device_changes")
 }
 
 model PanelTask {
@@ -82,6 +100,8 @@ model WhiteAccess {
   subscriptionUrl String?     @map("subscription_url")
   expiresAt      DateTime?    @map("expires_at") @db.Timestamptz(3)
   issuedAt       DateTime?    @map("issued_at") @db.Timestamptz(3)
+  deviceLimit    Int          @default(3) @map("device_limit")
+  deviceResetRevision Int     @default(0) @map("device_reset_revision")
   revision       Int          @default(0)
   nextAttemptAt  DateTime?    @map("next_attempt_at") @db.Timestamptz(3)
   attempts       Int          @default(0)
@@ -115,6 +135,7 @@ model SubscriptionReminder {
 enum OrderKind {
   SUBSCRIPTION
   TRAFFIC_PACKAGE
+  DEVICE_ADDON
 }
 
 enum OrderState {
@@ -137,6 +158,9 @@ model Order {
   kind            OrderKind  @default(SUBSCRIPTION)
   days            Int
   devices         Int
+  deviceBaseline  Int?       @map("device_baseline")
+  deviceTermEndsAt DateTime?  @map("device_term_ends_at") @db.Timestamptz(3)
+  reductionVersion Int?       @map("reduction_version")
   mainSquadUuid   String     @map("main_squad_uuid") @db.Uuid
   trafficBytes    BigInt     @map("traffic_bytes")
   state           OrderState @default(CREATING)

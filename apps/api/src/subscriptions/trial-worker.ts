@@ -19,6 +19,7 @@ export class TrialWorker {
   ) {}
 
   async processNext(now = new Date()): Promise<boolean> {
+    await this.trials.advanceDeviceChanges(now);
     const candidate = await this.tasks.next(now);
     if (!candidate) return false;
 
@@ -38,13 +39,20 @@ export class TrialWorker {
 
       let account: PanelAccount | undefined;
       let outcome: 'DONE' | 'FAILED' | Date = 'FAILED';
-      const { paidUntil, panelUserId, expiresAt } = await this.trials.provisioningTarget(task.subscriptionId, tx);
+      const {
+        paidUntil, panelUserId, expiresAt, deviceLimit, deviceResetRevision, confirmedResetRevision,
+      } = await this.trials.provisioningTarget(task.subscriptionId, tx);
       const paid = paidUntil !== null;
       if (paid || task.expiresAt > now) {
         try {
           if (paid) {
             if (!this.panel.provisionPaid) throw new Error('Paid provisioning is unavailable.');
-            account = await this.panel.provisionPaid(task, panelUserId);
+            const updated = await this.panel.provisionPaid(task, panelUserId, deviceLimit);
+            if (panelUserId !== null && confirmedResetRevision < deviceResetRevision) {
+              if (!this.panel.resetDevices) throw new Error('Remnawave device reset is unavailable.');
+              await this.panel.resetDevices(updated.id);
+            }
+            account = updated;
           } else {
             account = await this.panel.findTrial(task) ?? await this.panel.createTrial(task);
           }
@@ -66,7 +74,9 @@ export class TrialWorker {
 
       if (await this.tasks.finish(tx, task, outcome)) {
         if (account) {
-          await this.trials.confirm(tx, task.subscriptionId, task.expiresAt, account, task.telegramId, !paid, now);
+          await this.trials.confirm(tx, task.subscriptionId, task.expiresAt, account, task.telegramId, !paid, now, {
+            limit: deviceLimit, resetRevision: deviceResetRevision,
+          });
         } else if (outcome === 'FAILED') {
           await this.trials.fail(tx, task.subscriptionId);
         }

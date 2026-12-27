@@ -1,4 +1,4 @@
-import { Injectable } from '@nestjs/common';
+import { ConflictException, Injectable } from '@nestjs/common';
 import type { AccessStatus, TrialStatus } from '@graphite/shared';
 import { DatabaseService } from '../database.service.js';
 import type { Prisma } from '../generated/prisma/client.js';
@@ -51,8 +51,8 @@ export class TrialsService {
   confirmedAccess(userId: string, now: Date, tx: Prisma.TransactionClient = this.database.client) {
     return tx.subscription.findFirst({
       where: { userId, expiresAt: { gt: now }, panelUserId: { not: null } },
-      select: { id: true, expiresAt: true },
-    }).then((active) => active?.expiresAt ? { id: active.id, expiresAt: active.expiresAt } : null);
+      select: { id: true, expiresAt: true, confirmedDeviceLimit: true, confirmedResetRevision: true },
+    }).then((active) => active?.expiresAt ? { ...active, expiresAt: active.expiresAt } : null);
   }
 
   subscriptionId(tx: Prisma.TransactionClient, userId: string) {
@@ -62,8 +62,98 @@ export class TrialsService {
   provisioningTarget(subscriptionId: string, tx: Prisma.TransactionClient = this.database.client) {
     return tx.subscription.findUniqueOrThrow({
       where: { id: subscriptionId },
-      select: { userId: true, paidUntil: true, panelUserId: true, expiresAt: true },
+      select: {
+        userId: true, paidUntil: true, panelUserId: true, expiresAt: true,
+        deviceLimit: true, deviceResetRevision: true, confirmedResetRevision: true,
+      },
     });
+  }
+
+  async deviceTerms(userId: string | undefined, now: Date, tx: Prisma.TransactionClient = this.database.client) {
+    const subscription = userId ? await tx.subscription.findUnique({
+      where: { userId },
+      include: { deviceChanges: { orderBy: { effectiveAt: 'asc' } } },
+    }) : null;
+    const changes = subscription?.deviceChanges ?? [];
+    const due = changes.filter((change) => change.effectiveAt <= now).at(-1);
+    const scheduled = changes.find((change) => change.effectiveAt > now);
+    const limit = due?.deviceLimit ?? subscription?.deviceLimit ?? 3;
+    const nextLimit = changes.at(-1)?.deviceLimit ?? limit;
+    const toRemove = subscription?.devicesToRemove ?? 0;
+    const paidUntil = subscription?.paidUntil ?? null;
+    const activePaid = !!(paidUntil && paidUntil > now && subscription?.state === 'ISSUED' &&
+      subscription.panelUserId && subscription.expiresAt && subscription.expiresAt > now);
+    return {
+      limit, nextLimit, toRemove, paidUntil, activePaid, subscriptionId: subscription?.id,
+      reductionVersion: subscription?.reductionVersion ?? 0,
+      scheduled: scheduled ? { limit: scheduled.deviceLimit, startsAt: scheduled.effectiveAt } : null,
+      resetRevision: subscription?.deviceResetRevision ?? 0,
+      updating: !!subscription && (limit !== subscription.confirmedDeviceLimit ||
+        subscription.deviceResetRevision !== subscription.confirmedResetRevision),
+    };
+  }
+
+  async setReduction(userId: string, limit: number | null, now: Date) {
+    await this.database.client.$transaction(async (tx) => {
+      await lockUser(tx, userId);
+      const terms = await this.deviceTerms(userId, now, tx);
+      if (!terms.paidUntil || (limit !== null && limit >= terms.nextLimit)) {
+        throw new ConflictException('Выберите лимит меньше текущего лимита продления.');
+      }
+      const toRemove = limit === null ? 0 : terms.nextLimit - limit;
+      if (toRemove === terms.toRemove) return;
+      await tx.subscription.update({
+        where: { userId }, data: { devicesToRemove: toRemove, reductionVersion: { increment: 1 } },
+      });
+    });
+  }
+
+  async scheduleReduction(tx: Prisma.TransactionClient, userId: string, limit: number, now: Date) {
+    const subscription = await tx.subscription.update({
+      where: { userId }, data: { devicesToRemove: 0, reductionVersion: { increment: 1 } },
+    });
+    const effectiveAt = new Date(Math.max(now.getTime(), subscription.paidUntil?.getTime() ?? 0));
+    await tx.deviceChange.create({ data: { subscriptionId: subscription.id, deviceLimit: limit, effectiveAt } });
+  }
+
+  async advanceDeviceChanges(now: Date) {
+    const due = await this.database.client.deviceChange.findFirst({
+      where: { effectiveAt: { lte: now } },
+      orderBy: { effectiveAt: 'asc' },
+      select: { subscription: { select: { userId: true } } },
+    });
+    if (!due) return;
+    await this.database.client.$transaction(async (tx) => {
+      await lockUser(tx, due.subscription.userId);
+      await this.applyDueDeviceChanges(tx, due.subscription.userId, now);
+    });
+  }
+
+  async applyDueDeviceChanges(tx: Prisma.TransactionClient, userId: string, now: Date) {
+    const subscription = await tx.subscription.findUnique({
+      where: { userId },
+      include: { deviceChanges: { where: { effectiveAt: { lte: now } }, orderBy: { effectiveAt: 'desc' }, take: 1 } },
+    });
+    const due = subscription?.deviceChanges[0];
+    if (!subscription || !due) return;
+    await tx.deviceChange.deleteMany({ where: { subscriptionId: subscription.id, effectiveAt: { lte: now } } });
+    if (due.deviceLimit === subscription.deviceLimit) return;
+    await tx.subscription.update({ where: { userId }, data: {
+      deviceLimit: due.deviceLimit,
+      deviceResetRevision: { increment: Number(due.deviceLimit < subscription.deviceLimit) },
+    } });
+    await this.tasks.refreshPaid(tx, subscription.id, now);
+  }
+
+  async addDevices(tx: Prisma.TransactionClient, userId: string, quantity: number, now: Date) {
+    const subscription = await tx.subscription.update({
+      where: { userId }, data: { deviceLimit: { increment: quantity } },
+    });
+    // Purchased slots also belong to periods that are already paid for.
+    await tx.deviceChange.updateMany({
+      where: { subscriptionId: subscription.id }, data: { deviceLimit: { increment: quantity } },
+    });
+    await this.tasks.refreshPaid(tx, subscription.id, now);
   }
 
   async applyPayment(
@@ -93,6 +183,7 @@ export class TrialsService {
     telegramId: bigint,
     trial: boolean,
     now: Date,
+    devices?: { limit: number; resetRevision: number },
   ): Promise<void> {
     await tx.subscription.update({
       where: { id: subscriptionId },
@@ -101,6 +192,7 @@ export class TrialsService {
         expiresAt,
         panelUserId: BigInt(account.id),
         subscriptionUrl: account.subscriptionUrl,
+        ...(devices ? { confirmedDeviceLimit: devices.limit, confirmedResetRevision: devices.resetRevision } : {}),
       },
     });
     await this.white.confirmSubscription(tx, subscriptionId, telegramId, trial, now);

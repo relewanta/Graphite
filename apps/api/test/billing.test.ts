@@ -35,7 +35,7 @@ const whitePanel = {
 const config = {
   baseUrl: 'https://platega.example.test', merchantId: randomUUID(), secret: 'fixture-only',
   whitePackage: { bytes: packageBytes, priceKopecks: packagePrice },
-  priceKopecks: 100, adminTelegramId: 99, retryWindowMs: 120_000,
+  priceKopecks: 100, devicePriceKopecks: 100, adminTelegramId: 99, retryWindowMs: 120_000,
   miniappUrl: 'https://graphite.example.test', mainSquadUuid: '56e53ade-2182-46cf-a3af-5b1887d7e276',
 };
 const botToken = 'test-bot-token';
@@ -57,7 +57,9 @@ const provider = {
     if (known) return getLink(known);
     const input = JSON.parse(body);
     const order = await database.client.order.findUniqueOrThrow({ where: { id: input.orderId } });
-    const price = order.kind === 'TRAFFIC_PACKAGE' ? packagePrice : config.priceKopecks;
+    const price = order.kind === 'TRAFFIC_PACKAGE' ? packagePrice : order.kind === 'SUBSCRIPTION'
+      ? config.priceKopecks + (order.devices - 3) * config.devicePriceKopecks
+      : order.amountKopecks;
     expect(input).toMatchObject({
       usageMode: 1, paymentMode: 1, paymentMethod: 2, currency: 'RUB',
       minAmount: (price / 100).toFixed(2), maxAmount: (price / 100).toFixed(2), payload: input.orderId,
@@ -132,9 +134,11 @@ function initData(id: number, timestamp = Math.floor(Date.now() / 1000)): string
   return params.toString();
 }
 
-async function request(id: number, path = '', timestamp?: number) {
+async function request(id: number, path = '', timestamp?: number, body?: object) {
   return fetch(`${await app.getUrl()}/api/miniapp${path}`, {
-    method: path && path !== '/white-traffic' ? 'POST' : 'GET', headers: { Authorization: `tma ${initData(id, timestamp)}` },
+    method: path && path !== '/white-traffic' ? 'POST' : 'GET',
+    headers: { Authorization: `tma ${initData(id, timestamp)}`, ...(body ? { 'Content-Type': 'application/json' } : {}) },
+    body: body ? JSON.stringify(body) : undefined,
   });
 }
 
@@ -190,11 +194,12 @@ it('defaults to disabled and validates positive prices when enabled', () => {
   })).toThrow(/PLAN_PRICE_KOPECKS/);
   const env = {
     BILLING_ENABLED: 'true', PLATEGA_MERCHANT_ID: config.merchantId, PLATEGA_SECRET: config.secret,
-    PLAN_PRICE_KOPECKS: '100', BILLING_ADMIN_TELEGRAM_ID: '99', MINIAPP_URL: config.miniappUrl,
+    PLAN_PRICE_KOPECKS: '100', DEVICE_PRICE_KOPECKS: '100', BILLING_ADMIN_TELEGRAM_ID: '99', MINIAPP_URL: config.miniappUrl,
     REMNAWAVE_MAIN_SQUAD_UUID: config.mainSquadUuid, REMNAWAVE_WHITE_SQUAD_UUID: whiteSquad,
     WHITE_TRAFFIC_PACKAGE_BYTES: '10737418240', WHITE_TRAFFIC_PACKAGE_PRICE_KOPECKS: '100',
   };
-  expect(readBillingConfig(env)?.whitePackage).toEqual({ bytes: packageBytes, priceKopecks: 100 });
+  expect(readBillingConfig(env)).toMatchObject({ devicePriceKopecks: 100, whitePackage: { bytes: packageBytes, priceKopecks: 100 } });
+  expect(() => readBillingConfig({ ...env, DEVICE_PRICE_KOPECKS: '0' })).toThrow(/DEVICE_PRICE_KOPECKS/);
   expect(() => readBillingConfig({ ...env, REMNAWAVE_WHITE_SQUAD_UUID: config.mainSquadUuid })).toThrow(/must differ/);
 });
 
@@ -368,7 +373,7 @@ it('has the operator report unknown settlement without keeping an invoice visibl
     env: {
       ...process.env, DATABASE_URL: databaseUrl, BILLING_ENABLED: 'true',
       PLATEGA_BASE_URL: config.baseUrl, PLATEGA_MERCHANT_ID: config.merchantId, PLATEGA_SECRET: config.secret,
-      PLAN_PRICE_KOPECKS: '100', BILLING_ADMIN_TELEGRAM_ID: '99', MINIAPP_URL: config.miniappUrl,
+      PLAN_PRICE_KOPECKS: '100', DEVICE_PRICE_KOPECKS: '100', BILLING_ADMIN_TELEGRAM_ID: '99', MINIAPP_URL: config.miniappUrl,
       REMNAWAVE_MAIN_SQUAD_UUID: config.mainSquadUuid, PLATEGA_IDEMPOTENCY_WINDOW_SECONDS: '',
     },
     encoding: 'utf8',
@@ -637,4 +642,127 @@ it('retries a rejected reminder, skips blocked recipients, and leaves uncertain 
     .toMatchObject({ state: 'UNKNOWN' });
   expect(deliver.mock.calls.filter(([id]) => id === '125' || id === '126').map(([id]) => id).sort())
     .toEqual(['125', '125', '126']);
+});
+
+const utcDay = 86_400_000;
+
+async function issuePaidDevices(telegramId: number, limit: number, expiresAt: Date) {
+  const subscriptionId = await issuedTrial(telegramId, expiresAt);
+  await database.client.subscription.update({
+    where: { id: subscriptionId }, data: { paidUntil: expiresAt, deviceLimit: limit, confirmedDeviceLimit: limit },
+  });
+  await database.client.panelTask.update({ where: { subscriptionId }, data: { expiresAt } });
+  return subscriptionId;
+}
+
+async function addon(telegramId: number, quantity: number): Promise<BillingOrder> {
+  const response = await request(telegramId, '/devices/purchase', undefined, { quantity });
+  expect(response.status).toBe(200);
+  return response.json();
+}
+
+async function confirmDeviceOrder(order: BillingOrder) {
+  const link = await linkFor(order);
+  const payment = consume(link, 'CONFIRMED');
+  expect((await callback(link, payment)).status).toBe(200);
+  expect((await callback(link, payment)).status).toBe(200);
+  await processCallbacks(order.id);
+  return database.client.order.findUniqueOrThrow({ where: { id: order.id } });
+}
+
+it('rejects device purchases during a trial and rejects invalid quantities at the boundary', async () => {
+  await issuedTrial(141, new Date(Date.now() + utcDay));
+  expect((await request(141, '/devices/purchase', undefined, { quantity: 1 })).status).toBe(409);
+  expect((await request(141, '/devices/purchase', undefined, { quantity: 1.5 })).status).toBe(400);
+});
+
+it.each(['old-first', 'new-first'])('applies two distinct addon payments up to the cap and converts overflow (%s)', async (sequence) => {
+  const telegramId = sequence === 'old-first' ? 142 : 143;
+  const expiry = new Date(Date.now() + 30 * utcDay);
+  const id = await issuePaidDevices(telegramId, 8, expiry);
+  const old = await addon(telegramId, 2);
+  expect(old).toMatchObject({ kind: 'DEVICE_ADDON', amountKopecks: 200 });
+  await request(telegramId, `/orders/${old.id}/cancel`);
+  const newer = await addon(telegramId, 1);
+  const [first, second] = sequence === 'old-first' ? [old, newer] : [newer, old];
+  expect((await confirmDeviceOrder(first)).state).toBe('PAID');
+  const late = await confirmDeviceOrder(second);
+  expect(late.state).toBe('PAID');
+  const subscription = await database.client.subscription.findUniqueOrThrow({ where: { id } });
+  expect(subscription.deviceLimit).toBe(10);
+  expect(subscription.paidUntil).toEqual(new Date(expiry.getTime() + 4 * utcDay));
+  expect(await database.client.billingNotice.count({ where: { orderId: { in: [old.id, newer.id] } } })).toBe(0);
+});
+
+it('converts an expired addon into days and leaves unused device capacity intact', async () => {
+  const telegramId = 144;
+  const id = await issuePaidDevices(telegramId, 5, new Date(Date.now() + utcDay));
+  const order = await addon(telegramId, 1);
+  const expired = new Date(Date.now() - utcDay);
+  await database.client.order.update({ where: { id: order.id }, data: { deviceTermEndsAt: expired } });
+  await database.client.subscription.update({ where: { id }, data: { paidUntil: expired, expiresAt: expired } });
+  const result = await confirmDeviceOrder(order);
+  const subscription = await database.client.subscription.findUniqueOrThrow({ where: { id } });
+  expect(subscription.deviceLimit).toBe(5);
+  expect(subscription.paidUntil?.getTime()).toBe(result.appliedAt!.getTime() + 10 * utcDay);
+});
+
+it('recalculates the days on a late renewal when an addon has changed the limit', async () => {
+  const telegramId = 145;
+  const expiry = new Date(Date.now() + utcDay);
+  const id = await issuePaidDevices(telegramId, 3, expiry);
+  const oldRenewal = await start(telegramId);
+  await request(telegramId, `/orders/${oldRenewal.id}/cancel`);
+  await confirmDeviceOrder(await addon(telegramId, 1));
+  await confirmDeviceOrder(oldRenewal);
+  expect(await database.client.subscription.findUniqueOrThrow({ where: { id } })).toMatchObject({
+    deviceLimit: 4, paidUntil: new Date(expiry.getTime() + 15 * utcDay),
+  });
+});
+
+it('keeps the paid limit until the renewal starts and retries only the unfinished account reset', async () => {
+  const telegramId = 146;
+  const expiry = new Date(Date.now() + utcDay);
+  const id = await issuePaidDevices(telegramId, 5, expiry);
+  const reduce = (limit: number | null) => request(telegramId, '/devices/reduction', undefined, { limit });
+  expect((await reduce(4)).status).toBe(200);
+  expect((await reduce(null)).status).toBe(200);
+  expect((await reduce(3)).status).toBe(200);
+  const renewal = await start(telegramId);
+  expect(renewal.amountKopecks).toBe(100);
+  await confirmDeviceOrder(renewal);
+  const subscription = await database.client.subscription.findUniqueOrThrow({ where: { id } });
+  expect(subscription).toMatchObject({ deviceLimit: 5, paidUntil: new Date(expiry.getTime() + 30 * utcDay) });
+  expect(await database.client.deviceChange.findFirst({ where: { subscriptionId: id } }))
+    .toMatchObject({ deviceLimit: 3, effectiveAt: expiry });
+  await database.client.whiteAccess.update({
+    where: { subscriptionId: id }, data: { panelUserId: 9146n, deviceLimit: 5, nextAttemptAt: null },
+  });
+
+  const mainPanel = {
+    findTrial: vi.fn(), createTrial: vi.fn(), resetDevices: vi.fn().mockResolvedValue(undefined),
+    provisionPaid: vi.fn().mockResolvedValue({ id: telegramId, subscriptionUrl: 'https://vpn.example.test/main' }),
+  };
+  const mainWorker = new TrialWorker(database, tasks, trials, mainPanel);
+  await trials.advanceDeviceChanges(new Date(expiry.getTime() - 1));
+  expect(await database.client.subscription.findUniqueOrThrow({ where: { id } })).toMatchObject({ deviceLimit: 5 });
+  await trials.advanceDeviceChanges(expiry);
+  await database.client.panelTask.update({ where: { subscriptionId: id }, data: { nextAttemptAt: new Date(0) } });
+  expect(await mainWorker.processNext(expiry)).toBe(true);
+  expect(mainPanel.provisionPaid).toHaveBeenCalledWith(expect.objectContaining({ subscriptionId: id }), BigInt(telegramId), 3);
+  expect(mainPanel.resetDevices).toHaveBeenCalledExactlyOnceWith(telegramId);
+
+  const resetWhite = vi.fn().mockRejectedValueOnce(new Error('Unavailable')).mockResolvedValue(undefined);
+  const white = new WhiteAccess(database, {
+    provisionWhite: vi.fn().mockResolvedValue({ id: 9146, subscriptionUrl: 'https://vpn.example.test/white' }),
+    whiteTraffic: vi.fn(), resetDevices: resetWhite,
+  }, whiteSquad);
+  for (const now of [expiry, new Date(expiry.getTime() + 6_000)]) {
+    await database.client.whiteAccess.update({ where: { subscriptionId: id }, data: { nextAttemptAt: new Date(0) } });
+    expect(await white.processNext(trials, undefined, now)).toBe(true);
+  }
+  expect(resetWhite.mock.calls).toEqual([[9146], [9146]]);
+  expect(await database.client.whiteAccess.findUniqueOrThrow({ where: { subscriptionId: id } }))
+    .toMatchObject({ deviceLimit: 3, deviceResetRevision: 1, nextAttemptAt: null });
+  expect(mainPanel.resetDevices).toHaveBeenCalledTimes(1);
 });

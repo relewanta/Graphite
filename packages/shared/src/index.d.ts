@@ -11,7 +11,7 @@ export type AccessStatus = (TrialStatus & { paid?: boolean }) | { status: 'updat
 
 export interface BillingOrder {
   id: string;
-  kind: 'SUBSCRIPTION' | 'TRAFFIC_PACKAGE';
+  kind: 'SUBSCRIPTION' | 'TRAFFIC_PACKAGE' | 'DEVICE_ADDON';
   state: 'CREATING' | 'WAITING' | 'CLOSING' | 'UNKNOWN' | 'CLOSED' | 'PAID' | 'REVIEW';
   amountKopecks: number;
   url: string | null;
@@ -31,8 +31,19 @@ export interface WhiteQuota {
   limitBytes: number;
 }
 
+export interface DeviceStatus {
+  limit: number;
+  renewalDevices: number;
+  offers: { quantity: number; amountKopecks: number; renewalKopecks: number }[];
+  nextLimit: number;
+  canReduce: boolean;
+  requestedLimit: number | null;
+  scheduled: { limit: number; startsAt: string } | null;
+  updating: boolean;
+}
+
 export interface MiniappStatus {
   access: AccessStatus;
   white?: WhiteStatus & { package: { bytes: number; priceKopecks: number } | null; canBuy: boolean };
-  billing: { priceKopecks: number; order: BillingOrder | null } | null;
+  billing: { priceKopecks: number; order: BillingOrder | null; devices?: DeviceStatus } | null;
 }

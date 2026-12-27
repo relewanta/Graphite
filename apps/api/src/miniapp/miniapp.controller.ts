@@ -1,4 +1,4 @@
-import { Controller, Get, HttpCode, Param, ParseUUIDPipe, Post, Req, Res, UseGuards } from '@nestjs/common';
+import { BadRequestException, Body, Controller, Get, HttpCode, Param, ParseUUIDPipe, Post, Req, Res, UseGuards } from '@nestjs/common';
 import { MiniappService } from './miniapp.service.js';
 import { TelegramGuard } from './telegram.guard.js';
 import type { MiniappRequest } from './telegram.guard.js';
@@ -23,6 +23,24 @@ export class MiniappController {
   @HttpCode(200)
   buyWhitePackage(@Req() request: MiniappRequest) {
     return this.miniapp.buyWhitePackage(request.telegramId);
+  }
+
+  @Post('devices/purchase')
+  @HttpCode(200)
+  buyDevices(@Req() request: MiniappRequest, @Body() body: unknown) {
+    if (!body || typeof body !== 'object' || !('quantity' in body) ||
+        typeof body.quantity !== 'number' || !Number.isInteger(body.quantity) ||
+        body.quantity < 1 || body.quantity > 7) throw new BadRequestException();
+    return this.miniapp.buyDevices(request.telegramId, body.quantity);
+  }
+
+  @Post('devices/reduction')
+  @HttpCode(200)
+  reduceDevices(@Req() request: MiniappRequest, @Body() body: unknown) {
+    if (!body || typeof body !== 'object' || !('limit' in body) ||
+        (body.limit !== null && (typeof body.limit !== 'number' || !Number.isInteger(body.limit) ||
+          body.limit < 3 || body.limit > 9))) throw new BadRequestException();
+    return this.miniapp.reduceDevices(request.telegramId, body.limit);
   }
 
   @Post('renewal')

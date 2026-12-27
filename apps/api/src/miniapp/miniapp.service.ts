@@ -45,6 +45,21 @@ export class MiniappService {
     return this.billing.start(userId, telegramId, undefined, 'TRAFFIC_PACKAGE');
   }
 
+  async buyDevices(telegramId: number, quantity: number) {
+    if (!this.billing) throw new NotFoundException();
+    const userId = await this.users.findByTelegramId(telegramId);
+    if (!userId) throw new NotFoundException();
+    return this.billing.start(userId, telegramId, undefined, 'DEVICE_ADDON', quantity);
+  }
+
+  async reduceDevices(telegramId: number, limit: number | null) {
+    if (!this.billing) throw new NotFoundException();
+    const userId = await this.users.findByTelegramId(telegramId);
+    if (!userId) throw new NotFoundException();
+    await this.trials.setReduction(userId, limit, new Date());
+    return { ok: true };
+  }
+
   async renewal(telegramId: number) {
     if (!this.billing) throw new NotFoundException();
     const userId = await this.users.ensureTelegramUser(telegramId);

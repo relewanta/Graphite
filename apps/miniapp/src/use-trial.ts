@@ -27,7 +27,7 @@ export function useTrial(initData: string) {
     refetchInterval: ({ state }) => {
       const access = state.data?.access;
       if (expired || unauthorized(state.error)) return false;
-      if (state.data?.billing?.order || state.data?.white?.status === 'updating' ||
+      if (state.data?.billing?.order || state.data?.billing?.devices?.updating || state.data?.white?.status === 'updating' ||
           access?.status === 'pending' || access?.status === 'updating') return 2_000;
       if (state.data?.billing) return 10_000;
       if (access?.status === 'issued' && Date.parse(access.expiresAt) > Date.now()) {
