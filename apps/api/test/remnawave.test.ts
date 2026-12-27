@@ -70,3 +70,29 @@ it('distinguishes official absence and duplicate errors and refuses a mismatched
   await expect(client.createTrial(trial)).rejects.toMatchObject({ retryable: true });
   await expect(client.findTrial(trial)).rejects.toMatchObject({ retryable: false });
 });
+
+it('treats the username lookup A063 as absence so the trial can be created', async () => {
+  const fetcher = vi.fn<typeof fetch>()
+    .mockResolvedValueOnce(Response.json({ errorCode: 'A063' }, { status: 404 }))
+    .mockResolvedValueOnce(Response.json({ response: account }, { status: 201 }));
+  const client = new RemnawaveClient('https://panel.example.test', 'fixture-token', fetcher);
+
+  const issued = await client.findTrial(trial) ?? await client.createTrial(trial);
+  expect(issued).toEqual({ id: 42, subscriptionUrl });
+  expect(fetcher.mock.calls.map(([, options]) => options?.method)).toEqual(['GET', 'POST']);
+});
+
+it('logs method and path for an unrelated 404 without copying secrets from the response', async () => {
+  const fetcher = vi.fn<typeof fetch>()
+    .mockImplementation(async () => Response.json({ message: 'fixture-secret' }, { status: 404 }));
+  const client = new RemnawaveClient('https://panel.example.test', 'fixture-token', fetcher);
+
+  await expect(client.findTrial(trial)).rejects.toMatchObject({
+    message: `GET /api/users/by-username/${trial.username}: Remnawave returned HTTP 404.`,
+    retryable: false,
+  });
+  await expect(client.createTrial(trial)).rejects.toMatchObject({
+    message: 'POST /api/users: Remnawave returned HTTP 404.',
+    retryable: false,
+  });
+});
