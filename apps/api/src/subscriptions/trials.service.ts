@@ -4,6 +4,8 @@ import { DatabaseService } from '../database.service.js';
 import type { Prisma } from '../generated/prisma/client.js';
 import type { Subscription } from '../generated/prisma/client.js';
 import { lockUser } from '../users/users.service.js';
+import { scheduleReminders } from '../notifications/subscription-reminders.js';
+import { WhiteAccess } from '../panel/white-access.js';
 import { PanelTasks } from '../panel/panel-tasks.js';
 import type { PanelAccount } from '../panel/remnawave.js';
 
@@ -13,7 +15,11 @@ export function paidExpiry(now: Date, previous: Date | null, days: number): Date
 
 @Injectable()
 export class TrialsService {
-  constructor(private readonly database: DatabaseService, private readonly tasks: PanelTasks) {}
+  private readonly white: WhiteAccess;
+
+  constructor(private readonly database: DatabaseService, private readonly tasks: PanelTasks) {
+    this.white = new WhiteAccess(database);
+  }
 
   async status(userId: string | undefined, now = new Date()): Promise<TrialStatus> {
     const trial = userId
@@ -40,6 +46,17 @@ export class TrialsService {
       return { status: 'updating' };
     }
     return { ...this.describe(subscription, now), ...(subscription?.paidUntil ? { paid: true } : {}) };
+  }
+
+  confirmedAccess(userId: string, now: Date, tx: Prisma.TransactionClient = this.database.client) {
+    return tx.subscription.findFirst({
+      where: { userId, expiresAt: { gt: now }, panelUserId: { not: null } },
+      select: { id: true, expiresAt: true },
+    }).then((active) => active?.expiresAt ? { id: active.id, expiresAt: active.expiresAt } : null);
+  }
+
+  subscriptionId(tx: Prisma.TransactionClient, userId: string) {
+    return tx.subscription.findUnique({ where: { userId }, select: { id: true } });
   }
 
   provisioningTarget(subscriptionId: string, tx: Prisma.TransactionClient = this.database.client) {
@@ -73,6 +90,9 @@ export class TrialsService {
     subscriptionId: string,
     expiresAt: Date,
     account: PanelAccount,
+    telegramId: bigint,
+    trial: boolean,
+    now: Date,
   ): Promise<void> {
     await tx.subscription.update({
       where: { id: subscriptionId },
@@ -83,6 +103,8 @@ export class TrialsService {
         subscriptionUrl: account.subscriptionUrl,
       },
     });
+    await this.white.confirmSubscription(tx, subscriptionId, telegramId, trial, now);
+    await scheduleReminders(tx, subscriptionId, telegramId, expiresAt, trial);
   }
 
   async fail(tx: Prisma.TransactionClient, subscriptionId: string): Promise<void> {

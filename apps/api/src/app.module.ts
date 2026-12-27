@@ -11,6 +11,8 @@ import { MiniappController } from './miniapp/miniapp.controller.js';
 import { MiniappService } from './miniapp/miniapp.service.js';
 import { MINIAPP_CONFIG } from './miniapp/miniapp-config.js';
 import type { MiniappConfig } from './miniapp/miniapp-config.js';
+import type { WhitePanel } from './panel/remnawave.js';
+import { WhiteAccess } from './panel/white-access.js';
 import { PanelTasks } from './panel/panel-tasks.js';
 import { TrialsService } from './subscriptions/trials.service.js';
 import { UsersService } from './users/users.service.js';
@@ -26,12 +28,18 @@ export function createApp(
   miniappConfig: MiniappConfig,
   billingConfig: BillingConfig | null = null,
   provider?: Platega,
+  whitePanel?: { panel: WhitePanel; squadUuid: string },
 ) {
   return NestFactory.create(
     {
       module: AppModule,
       providers: [
         { provide: MINIAPP_CONFIG, useValue: miniappConfig },
+        {
+          provide: WhiteAccess,
+          inject: [DatabaseService],
+          useFactory: (database: DatabaseService) => new WhiteAccess(database, whitePanel?.panel, whitePanel?.squadUuid),
+        },
         {
           provide: BILLING,
           inject: [DatabaseService, TrialsService],

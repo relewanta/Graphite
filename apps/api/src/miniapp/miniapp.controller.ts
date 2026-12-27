@@ -13,6 +13,18 @@ export class MiniappController {
     return this.miniapp.status(request.telegramId);
   }
 
+  @Get('white-traffic')
+  whiteQuota(@Req() request: MiniappRequest, @Res({ passthrough: true }) response: { setHeader(name: string, value: string): void }) {
+    response.setHeader('Cache-Control', 'no-store');
+    return this.miniapp.whiteQuota(request.telegramId);
+  }
+
+  @Post('white-traffic/package')
+  @HttpCode(200)
+  buyWhitePackage(@Req() request: MiniappRequest) {
+    return this.miniapp.buyWhitePackage(request.telegramId);
+  }
+
   @Post('renewal')
   @HttpCode(200)
   renewal(@Req() request: MiniappRequest) {

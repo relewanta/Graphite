@@ -5,7 +5,10 @@ import { MiniappError } from './trial-api';
 const priceFormat = new Intl.NumberFormat('ru', { style: 'currency', currency: 'RUB' });
 const dateFormat = new Intl.DateTimeFormat('ru', { dateStyle: 'medium', timeStyle: 'short' });
 
-function Key({ url }: { url: string }) {
+const gigabytes = 1_073_741_824;
+const trafficFormat = new Intl.NumberFormat('ru', { maximumFractionDigits: 2 });
+
+function Key({ url, label = 'Ссылка подписки' }: { url: string; label?: string }) {
   const [message, setMessage] = useState('');
   async function copy() {
     try {
@@ -17,7 +20,7 @@ function Key({ url }: { url: string }) {
   }
   return (
     <>
-      <label>Ссылка подписки <input type="url" readOnly value={url} /></label>
+      <label>{label} <input type="url" readOnly value={url} /></label>
       <button type="button" onClick={() => void copy()}>Скопировать ссылку</button>
       <p role="status">{message}</p>
     </>
@@ -25,10 +28,11 @@ function Key({ url }: { url: string }) {
 }
 
 export function TrialScreen({ initData }: { initData: string }) {
-  const { trial, activation, expired, remaining } = useTrial(initData);
+  const { trial, activation, expired, remaining, quota } = useTrial(initData);
   const error = activation.error ?? trial.error;
   const state = trial.data?.access;
   const billing = trial.data?.billing;
+  const white = trial.data?.white;
   const order = remaining > 0 ? billing?.order : null;
   const countdown = `${Math.floor(remaining / 60)}:${String(remaining % 60).padStart(2, '0')}`;
 
@@ -61,6 +65,19 @@ export function TrialScreen({ initData }: { initData: string }) {
       {(state?.status === 'expired' ||
         (state?.status === 'issued' && Date.parse(state.expiresAt) <= Date.now())) &&
         <p>{state.paid ? "Доступ закончился." : "Пробный доступ закончился."}</p>}
+      {white && (white.canBuy || white.status !== 'unissued') && (
+        <section aria-label="Белые списки">
+          <h2>Белые списки</h2>
+          {white.subscriptionUrl && <Key url={white.subscriptionUrl} label="Ссылка для белых списков" />}
+          {white.subscriptionUrl && quota && <p>Осталось {trafficFormat.format(quota.remainingBytes / gigabytes)} из {trafficFormat.format(quota.limitBytes / gigabytes)} ГБ</p>}
+          {white.status === 'updating' && <p role="status">Обновляем доступ к белым спискам…</p>}
+          {white.canBuy && white.package && !order && (
+            <button type="button" disabled={activation.isPending} onClick={() => activation.mutate({ type: 'white-package' })}>
+              Купить {trafficFormat.format(white.package.bytes / gigabytes)} ГБ за {priceFormat.format(white.package.priceKopecks / 100)}
+            </button>
+          )}
+        </section>
+      )}
       {billing && (
         <section aria-label="Оплата">
           <p>30 дней, до 3 устройств, безлимитный трафик. {priceFormat.format(billing.priceKopecks / 100)}</p>
@@ -72,7 +89,7 @@ export function TrialScreen({ initData }: { initData: string }) {
           )}
           {order && (
             <>
-              <p>Счёт на {priceFormat.format(order.amountKopecks / 100)}</p>
+              <p>{order.kind === 'TRAFFIC_PACKAGE' ? 'Пакет трафика для белых списков' : 'Подписка'}. Счёт на {priceFormat.format(order.amountKopecks / 100)}</p>
               {order.state === 'CREATING' && <p role="status">Создаём платёжную ссылку…</p>}
               <p>Счёт действует ещё <time dateTime={`PT${remaining}S`}>{countdown}</time>.</p>
               {(order.state === 'UNKNOWN' || order.state === 'REVIEW') &&
@@ -90,7 +107,9 @@ export function TrialScreen({ initData }: { initData: string }) {
                   Проверить оплату
                 </button>
               </p>
-              <p id="replacement-note">Если вы уже оплатили старый, дни всё равно зачислятся</p>
+              <p id="replacement-note">{order.kind === 'TRAFFIC_PACKAGE'
+                ? 'Если вы уже оплатили старый счёт, трафик всё равно зачислится'
+                : 'Если вы уже оплатили старый, дни всё равно зачислятся'}</p>
               <p>
                 <button type="button" aria-describedby="replacement-note" disabled={activation.isPending}
                   onClick={() => activation.mutate({ type: 'cancel', id: order.id })}>

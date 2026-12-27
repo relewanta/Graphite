@@ -1,4 +1,4 @@
-import type { AccessStatus, BillingOrder, MiniappStatus } from '@graphite/shared';
+import type { AccessStatus, BillingOrder, MiniappStatus, WhiteQuota } from '@graphite/shared';
 
 const checkFailed = 'Не удалось проверить оплату. Счёт не изменён — попробуйте ещё раз';
 
@@ -6,7 +6,8 @@ export class MiniappError extends Error {
   constructor(readonly status: number, check = false) {
     super(status === 401
       ? 'Откройте Graphite заново из Telegram.'
-      : status === 429 ? 'За последний час уже создано пять счетов. Попробуйте позже.'
+      : status === 409 ? 'Для покупки трафика нужна активная подписка.'
+        : status === 429 ? 'За последний час уже создано пять счетов. Попробуйте позже.'
         : check ? checkFailed : 'Не удалось обновить данные. Попробуйте ещё раз.');
   }
 }
@@ -51,9 +52,10 @@ function access(body: unknown): AccessStatus {
 function order(body: unknown, check = false): BillingOrder {
   if (body && typeof body === 'object') {
     const data: Record<string, unknown> = Object.fromEntries(Object.entries(body));
-    const { id, state, amountKopecks, url, deadline, canCancel, transactionPending } = data;
+    const { id, kind, state, amountKopecks, url, deadline, canCancel, transactionPending } = data;
     const parsedUrl = typeof url === 'string' ? URL.parse(url) : null;
     if (
+      (kind === 'SUBSCRIPTION' || kind === 'TRAFFIC_PACKAGE' || kind === undefined) &&
       typeof id === 'string' && /^[a-f\d-]{36}$/i.test(id) &&
       (state === 'CREATING' || state === 'WAITING' || state === 'CLOSING' || state === 'UNKNOWN' ||
         state === 'CLOSED' || state === 'PAID' || state === 'REVIEW') &&
@@ -62,21 +64,52 @@ function order(body: unknown, check = false): BillingOrder {
         !parsedUrl.username && !parsedUrl.password)) &&
       (deadline === null || (typeof deadline === 'string' && Number.isFinite(Date.parse(deadline)))) &&
       typeof canCancel === 'boolean' && typeof transactionPending === 'boolean'
-    ) return { id, state, amountKopecks, url, deadline, canCancel, transactionPending };
+    ) return { id, kind: kind ?? 'SUBSCRIPTION', state, amountKopecks, url, deadline, canCancel, transactionPending };
   }
   throw new MiniappError(502, check);
+}
+
+function positiveInteger(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value > 0;
+}
+
+function whiteStatus(value: unknown): MiniappStatus['white'] {
+  if (value === undefined) return undefined;
+  if (value && typeof value === 'object') {
+    const data: Record<string, unknown> = Object.fromEntries(Object.entries(value));
+    const { status, subscriptionUrl, revision, package: offer, canBuy } = data;
+    const url = typeof subscriptionUrl === 'string' ? URL.parse(subscriptionUrl) : null;
+    const whitePackage = offer && typeof offer === 'object' && 'bytes' in offer && positiveInteger(offer.bytes) &&
+      'priceKopecks' in offer && positiveInteger(offer.priceKopecks)
+      ? { bytes: offer.bytes, priceKopecks: offer.priceKopecks }
+      : null;
+    if ((status === 'unissued' || status === 'updating' || status === 'issued') && typeof canBuy === 'boolean' &&
+        ((subscriptionUrl === undefined && revision === undefined) ||
+          (typeof subscriptionUrl === 'string' && url?.protocol === 'https:' && !url.username && !url.password &&
+            positiveInteger(revision))) &&
+        (offer === null || whitePackage)) {
+      return {
+        status, canBuy, package: whitePackage,
+        ...(typeof subscriptionUrl === 'string' && positiveInteger(revision) ? { subscriptionUrl, revision } : {}),
+      };
+    }
+  }
+  throw new MiniappError(502);
 }
 
 export async function fetchStatus(initData: string): Promise<MiniappStatus> {
   const data = await request(initData, '', 'GET');
   if (data && typeof data === 'object' && 'access' in data && 'billing' in data) {
     const billing = data.billing;
+    if (billing === null) {
+      return { access: access(data.access), billing, white: whiteStatus('white' in data ? data.white : undefined) };
+    }
     if (billing && typeof billing === 'object' && 'priceKopecks' in billing &&
-      typeof billing.priceKopecks === 'number' && Number.isSafeInteger(billing.priceKopecks) &&
-      billing.priceKopecks > 0 && 'order' in billing) {
+        positiveInteger(billing.priceKopecks) && 'order' in billing) {
       return {
         access: access(data.access),
         billing: { priceKopecks: billing.priceKopecks, order: billing.order === null ? null : order(billing.order) },
+        white: whiteStatus('white' in data ? data.white : undefined),
       };
     }
     throw new MiniappError(502);
@@ -84,13 +117,27 @@ export async function fetchStatus(initData: string): Promise<MiniappStatus> {
   return { access: access(data), billing: null };
 }
 
+export async function fetchWhiteQuota(initData: string): Promise<WhiteQuota | null> {
+  const data = await request(initData, '/white-traffic', 'GET');
+  if (data && typeof data === 'object' && 'quota' in data) {
+    const quota = data.quota;
+    if (quota === null) return null;
+    if (quota && typeof quota === 'object' && 'limitBytes' in quota && positiveInteger(quota.limitBytes) &&
+        'remainingBytes' in quota && typeof quota.remainingBytes === 'number' && Number.isSafeInteger(quota.remainingBytes) &&
+        quota.remainingBytes >= 0 && quota.remainingBytes <= quota.limitBytes) {
+      return { limitBytes: quota.limitBytes, remainingBytes: quota.remainingBytes };
+    }
+  }
+  throw new MiniappError(502);
+}
+
 export function activateTrial(initData: string) {
   return request(initData, '/trial', 'POST').then(() => null);
 }
 
 export async function changeOrder(initData: string, action: OrderAction) {
-  const path = action.type === 'renewal' ? '/renewal' : `/orders/${encodeURIComponent(action.id)}/${action.type}`;
+  const path = action.type === 'renewal' ? '/renewal' : action.type === 'white-package' ? '/white-traffic/package' : `/orders/${encodeURIComponent(action.id)}/${action.type}`;
   return order(await request(initData, path, 'POST', action.type === 'check'), action.type === 'check');
 }
 
-export type OrderAction = { type: 'renewal' } | { type: 'check' | 'cancel' | 'replace'; id: string };
+export type OrderAction = { type: 'renewal' } | { type: 'white-package' } | { type: 'check' | 'cancel' | 'replace'; id: string };

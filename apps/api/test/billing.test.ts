@@ -1,9 +1,12 @@
 import { createHmac, randomUUID } from 'node:crypto';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { GrammyError } from 'grammy';
+import type { Api } from 'grammy';
 import type { BillingOrder, MiniappStatus } from '@graphite/shared';
 import { afterAll, beforeAll, expect, it, vi } from 'vitest';
 import { readBillingConfig, readDatabaseUrl } from '../src/env.js';
+import type { WhitePanel } from '../src/panel/remnawave.js';
 import type { PaymentLink, PaymentStatus, Platega } from '../src/billing/platega.js';
 
 const dist = '../dist/';
@@ -16,8 +19,22 @@ const { BillingService }: typeof import('../src/billing/billing.service.js') = a
 const { BillingWorker }: typeof import('../src/billing/billing-worker.js') = await import(dist + 'billing/billing-worker.js');
 const { PlategaError }: typeof import('../src/billing/platega.js') = await import(dist + 'billing/platega.js');
 
+const { WhiteAccess }: typeof import('../src/panel/white-access.js') = await import(dist + 'panel/white-access.js');
+const { SubscriptionReminders }: typeof import('../src/notifications/subscription-reminders.js') =
+  await import(dist + 'notifications/subscription-reminders.js');
+
+const whiteSquad = 'c8c4095e-c53a-4b88-afcc-43a8cc37543b';
+const packageBytes = 10_737_418_240;
+const packagePrice = 123;
+const trialBytes = 1_073_741_824;
+const whitePanel = {
+  provisionWhite: vi.fn<WhitePanel['provisionWhite']>(),
+  whiteTraffic: vi.fn<WhitePanel['whiteTraffic']>(),
+} satisfies WhitePanel;
+
 const config = {
   baseUrl: 'https://platega.example.test', merchantId: randomUUID(), secret: 'fixture-only',
+  whitePackage: { bytes: packageBytes, priceKopecks: packagePrice },
   priceKopecks: 100, adminTelegramId: 99, retryWindowMs: 120_000,
   miniappUrl: 'https://graphite.example.test', mainSquadUuid: '56e53ade-2182-46cf-a3af-5b1887d7e276',
 };
@@ -39,19 +56,21 @@ const provider = {
     const known = keys.get(key);
     if (known) return getLink(known);
     const input = JSON.parse(body);
+    const order = await database.client.order.findUniqueOrThrow({ where: { id: input.orderId } });
+    const price = order.kind === 'TRAFFIC_PACKAGE' ? packagePrice : config.priceKopecks;
     expect(input).toMatchObject({
       usageMode: 1, paymentMode: 1, paymentMethod: 2, currency: 'RUB',
-      minAmount: '1.00', maxAmount: '1.00', payload: input.orderId,
+      minAmount: (price / 100).toFixed(2), maxAmount: (price / 100).toFixed(2), payload: input.orderId,
       return: config.miniappUrl, failedUrl: config.miniappUrl,
     });
     expect(input).not.toHaveProperty('email');
-    expect((await database.client.order.findUniqueOrThrow({ where: { id: input.orderId } })).requestBody).toBe(body);
+    expect(order.requestBody).toBe(body);
     const id = randomUUID();
     const link: PaymentLink = {
       id, url: `https://pay.example.test/${id}`, active: true, revision: '1',
       expiresAt: new Date(input.expiresAt), orderId: input.orderId, payload: input.payload,
       usageMode: 1, paymentMode: 1, paymentMethod: 2, currency: 'RUB',
-      minAmount: 100, maxAmount: 100, consumedTransactionId: null, transactionsCount: 0,
+      minAmount: price, maxAmount: price, consumedTransactionId: null, transactionsCount: 0,
     };
     keys.set(key, id);
     links.set(id, link);
@@ -92,7 +111,8 @@ beforeAll(async () => {
   tasks = new PanelTasks(database);
   trials = new TrialsService(database, tasks);
   billing = new BillingService(database, trials, config, provider);
-  app = await createApp(databaseUrl, { botToken, mainSquadUuid: config.mainSquadUuid }, config, provider);
+  app = await createApp(databaseUrl, { botToken, mainSquadUuid: config.mainSquadUuid, whiteEnabled: true },
+    config, provider, { panel: whitePanel, squadUuid: whiteSquad });
   await app.listen(0, '127.0.0.1');
 }, 30_000);
 
@@ -114,7 +134,7 @@ function initData(id: number, timestamp = Math.floor(Date.now() / 1000)): string
 
 async function request(id: number, path = '', timestamp?: number) {
   return fetch(`${await app.getUrl()}/api/miniapp${path}`, {
-    method: path ? 'POST' : 'GET', headers: { Authorization: `tma ${initData(id, timestamp)}` },
+    method: path && path !== '/white-traffic' ? 'POST' : 'GET', headers: { Authorization: `tma ${initData(id, timestamp)}` },
   });
 }
 
@@ -131,7 +151,7 @@ async function linkFor(order: BillingOrder) {
 
 function consume(link: PaymentLink, status: string) {
   const payment: PaymentStatus = {
-    id: randomUUID(), status, payload: link.orderId, amountKopecks: 100,
+    id: randomUUID(), status, payload: link.orderId, amountKopecks: link.minAmount,
     currency: 'RUB', paymentMethod: 'SBPQR', remainingMs: 120_000,
   };
   payments.set(payment.id, payment);
@@ -143,11 +163,12 @@ function consume(link: PaymentLink, status: string) {
 }
 
 async function callback(link: PaymentLink, payment: PaymentStatus, secret = config.secret, refundId?: string) {
+  if (link.minAmount === null) throw new Error('Missing fixture link amount.');
   return fetch(`${await app.getUrl()}/api/billing/platega/callback`, {
     method: 'POST',
     headers: { 'X-MerchantId': config.merchantId, 'X-Secret': secret, 'Content-Type': 'application/json' },
     body: JSON.stringify({
-      id: payment.id, status: payment.status, amount: 1, currency: 'RUB',
+      id: payment.id, status: payment.status, amount: link.minAmount / 100, currency: 'RUB',
       paymentMethod: 2, payload: payment.payload, paymentLinkId: link.id,
       ...(refundId ? { refundId, refundStatus: 'Succeeded' } : {}),
     }),
@@ -167,6 +188,14 @@ it('defaults to disabled and validates positive prices when enabled', () => {
     BILLING_ENABLED: 'true', PLATEGA_MERCHANT_ID: config.merchantId, PLATEGA_SECRET: config.secret,
     PLAN_PRICE_KOPECKS: '1.5',
   })).toThrow(/PLAN_PRICE_KOPECKS/);
+  const env = {
+    BILLING_ENABLED: 'true', PLATEGA_MERCHANT_ID: config.merchantId, PLATEGA_SECRET: config.secret,
+    PLAN_PRICE_KOPECKS: '100', BILLING_ADMIN_TELEGRAM_ID: '99', MINIAPP_URL: config.miniappUrl,
+    REMNAWAVE_MAIN_SQUAD_UUID: config.mainSquadUuid, REMNAWAVE_WHITE_SQUAD_UUID: whiteSquad,
+    WHITE_TRAFFIC_PACKAGE_BYTES: '10737418240', WHITE_TRAFFIC_PACKAGE_PRICE_KOPECKS: '100',
+  };
+  expect(readBillingConfig(env)?.whitePackage).toEqual({ bytes: packageBytes, priceKopecks: 100 });
+  expect(() => readBillingConfig({ ...env, REMNAWAVE_WHITE_SQUAD_UUID: config.mainSquadUuid })).toThrow(/must differ/);
 });
 
 it('serializes concurrent starts, rejects foreign orders and returns 401 on expired initData', async () => {
@@ -453,4 +482,159 @@ it('allows five new invoices per rolling hour and leaves the fifth visible when 
   const next = await request(114, `/orders/${current.id}/replace`);
   expect(next.status).toBe(200);
   expect((await next.json()).id).not.toBe(current.id);
+});
+
+async function issuedTrial(telegramId: number, expiresAt: Date) {
+  expect((await request(telegramId, '/trial')).status).toBe(202);
+  const task = await database.client.panelTask.findFirstOrThrow({ where: { telegramId: BigInt(telegramId) } });
+  await database.client.$transaction(async (tx) => {
+    await tx.panelTask.update({ where: { id: task.id }, data: { state: 'DONE' } });
+    await trials.confirm(tx, task.subscriptionId, expiresAt, {
+      id: telegramId, subscriptionUrl: 'https://vpn.example.test/main',
+    }, BigInt(telegramId), true, new Date());
+  });
+  return task.subscriptionId;
+}
+
+it('shares the invoice slot across products, preserves the package on replacement, and credits both late callbacks once', async () => {
+  const telegramId = 121;
+  const path = '/white-traffic/package';
+  expect((await request(telegramId, path)).status).toBe(409);
+  const subscriptionId = await issuedTrial(telegramId, new Date(Date.now() + 60_000));
+
+  const main = await start(telegramId);
+  expect(await (await request(telegramId, path)).json()).toMatchObject({ id: main.id, kind: 'SUBSCRIPTION' });
+  await request(telegramId, `/orders/${main.id}/cancel`);
+  const first: BillingOrder = await (await request(telegramId, path)).json();
+  const firstLink = await linkFor(first);
+  const firstPayment = consume(firstLink, 'PENDING');
+  const second: BillingOrder = await (await request(telegramId, `/orders/${first.id}/replace`)).json();
+  expect(second).toMatchObject({ kind: 'TRAFFIC_PACKAGE', amountKopecks: packagePrice });
+  expect(await database.client.order.findUniqueOrThrow({ where: { id: first.id } })).toMatchObject({
+    trafficBytes: BigInt(packageBytes), days: 0,
+  });
+  const secondLink = await linkFor(second);
+  const secondPayment = consume(secondLink, 'CONFIRMED');
+  await request(telegramId, `/orders/${second.id}/cancel`);
+  await database.client.subscription.update({ where: { id: subscriptionId }, data: { expiresAt: new Date(0) } });
+  expect((await request(telegramId, path)).status).toBe(409);
+  const white = new WhiteAccess(database, whitePanel, whiteSquad);
+  whitePanel.provisionWhite.mockClear();
+  expect(await white.processNext(trials)).toBe(true);
+  expect(whitePanel.provisionWhite).not.toHaveBeenCalled();
+
+  const renewal = await start(telegramId);
+  consume(await linkFor(renewal), 'CONFIRMED');
+  firstPayment.status = 'CONFIRMED';
+  expect((await callback(firstLink, firstPayment)).status).toBe(200);
+  expect((await callback(secondLink, secondPayment)).status).toBe(200);
+  await Promise.all([processCallbacks(first.id), processCallbacks(second.id), billing.operate(renewal.id, 'recheck')]);
+  const pending = await database.client.whiteAccess.findUniqueOrThrow({ where: { subscriptionId } });
+  expect(pending.targetBytes).toBe(BigInt(trialBytes + 2 * packageBytes));
+  expect(await white.processNext(trials)).toBe(true);
+  expect(whitePanel.provisionWhite).not.toHaveBeenCalled();
+
+  const confirmed = await database.client.subscription.findUniqueOrThrow({ where: { id: subscriptionId } });
+  const account = { id: 9121, subscriptionUrl: 'https://vpn.example.test/white' };
+  await database.client.$transaction((tx) =>
+    trials.confirm(tx, subscriptionId, confirmed.paidUntil!, {
+      id: telegramId, subscriptionUrl: 'https://vpn.example.test/main',
+    }, BigInt(telegramId), false, new Date()));
+  whitePanel.provisionWhite.mockRejectedValueOnce(new Error('Lost panel response')).mockResolvedValue(account);
+  const now = new Date();
+  expect(await white.processNext(trials, undefined, now)).toBe(true);
+  expect(await white.processNext(trials, undefined, new Date(now.getTime() + 6_000))).toBe(true);
+  expect(whitePanel.provisionWhite.mock.calls).toEqual([
+    [expect.objectContaining({ limitBytes: pending.targetBytes, expiresAt: confirmed.paidUntil, squadUuid: whiteSquad })],
+    [expect.objectContaining({ limitBytes: pending.targetBytes, expiresAt: confirmed.paidUntil, squadUuid: whiteSquad })],
+  ]);
+  expect(await (await request(telegramId)).json()).toMatchObject({ white: { subscriptionUrl: account.subscriptionUrl } });
+});
+
+it('caches the authenticated white quota, refreshes after issuance and leaves the rest of the screen usable on failure', async () => {
+  const telegramId = 122;
+  const subscriptionId = await issuedTrial(telegramId, new Date(Date.now() + 86_400_000));
+  const white = new WhiteAccess(database, whitePanel, whiteSquad);
+  whitePanel.provisionWhite.mockResolvedValue({ id: 9122, subscriptionUrl: 'https://vpn.example.test/white-122' });
+  whitePanel.whiteTraffic.mockReset().mockResolvedValue({ limitBytes: trialBytes, usedBytes: trialBytes + 1 });
+  expect(await white.processNext(trials)).toBe(true);
+  const results = await Promise.all(Array.from({ length: 3 }, () => request(telegramId, '/white-traffic')));
+  for (const result of results) {
+    expect(result.headers.get('cache-control')).toBe('no-store');
+    expect(await result.json()).toEqual({ quota: { limitBytes: trialBytes, remainingBytes: 0 } });
+  }
+  expect(whitePanel.whiteTraffic).toHaveBeenCalledTimes(1);
+  expect(await (await request(123, '/white-traffic')).json()).toEqual({ quota: null });
+  expect(whitePanel.whiteTraffic).toHaveBeenCalledTimes(1);
+
+  const order: BillingOrder = await (await request(telegramId, '/white-traffic/package')).json();
+  consume(await linkFor(order), 'CONFIRMED');
+  expect((await billing.operate(order.id, 'recheck')).state).toBe('PAID');
+  await white.processNext(trials);
+  whitePanel.whiteTraffic.mockRejectedValueOnce(new Error('Panel offline'));
+  expect(await (await request(telegramId, '/white-traffic')).json()).toEqual({ quota: null });
+  expect(whitePanel.whiteTraffic).toHaveBeenCalledTimes(2);
+  expect(await (await request(telegramId)).json()).toMatchObject({
+    access: { status: 'issued' }, white: { status: 'issued', canBuy: true, revision: 2 },
+  });
+  expect(await database.client.whiteAccess.findUniqueOrThrow({ where: { subscriptionId } })).toMatchObject({
+    targetBytes: BigInt(trialBytes + packageBytes),
+  });
+});
+
+it('moves reminders to the confirmed renewal date and sends each threshold once', async () => {
+  const telegramId = 124;
+  const now = new Date();
+  const day = 86_400_000;
+  const oldExpiry = new Date(now.getTime() + 3 * day);
+  const subscriptionId = await issuedTrial(telegramId, oldExpiry);
+  const expiresAt = new Date(now.getTime() + 4 * day);
+  await database.client.$transaction((tx) =>
+    trials.confirm(tx, subscriptionId, expiresAt, { id: telegramId, subscriptionUrl: 'https://vpn.example.test/main' },
+      BigInt(telegramId), false, now));
+  const deliver = vi.fn().mockResolvedValue(undefined);
+  const reminders = new SubscriptionReminders(database, trials, { sendMessage: deliver }, config.miniappUrl);
+  const restarted = new SubscriptionReminders(database, trials, { sendMessage: deliver }, config.miniappUrl);
+  for (const days of [1, 3]) {
+    const due = new Date(now.getTime() + days * day);
+    while (await reminders.processNext(due)) { /* Drain other users' due reminders. */ }
+    expect(await restarted.processNext(due)).toBe(false);
+  }
+  expect(deliver.mock.calls.filter(([id]) => id === String(telegramId)).map(([, message]) => message))
+    .toEqual([expect.stringContaining('3 дней'), expect.stringContaining('1 день')]);
+  expect(await database.client.subscriptionReminder.findMany({
+    where: { subscriptionId }, orderBy: [{ expiresAt: 'asc' }, { days: 'desc' }],
+  })).toMatchObject([
+    { days: 1, state: 'SKIPPED' }, { days: 3, state: 'SENT' }, { days: 1, state: 'SENT' },
+  ]);
+});
+
+it('retries a rejected reminder, skips blocked recipients, and leaves uncertain delivery claimed after restart', async () => {
+  const now = new Date();
+  const expiresAt = new Date(now.getTime() + 60_000);
+  const blocked = await issuedTrial(125, expiresAt);
+  const uncertain = await issuedTrial(126, expiresAt);
+  const deliver = vi.fn<Api['sendMessage']>(async (id) => {
+    if (String(id) === '125') {
+      const retried = deliver.mock.calls.filter(([recipient]) => recipient === id).length > 1;
+      throw new GrammyError('sendMessage failed',
+        retried ? { ok: false, error_code: 403, description: 'blocked' } :
+          { ok: false, error_code: 429, description: 'rate limited', parameters: { retry_after: 2 } },
+        'sendMessage', {});
+    }
+    if (String(id) === '126') throw new Error('Connection lost after dispatch');
+    return { message_id: 1, date: 0, chat: { id: Number(id), type: 'private', first_name: 'Fixture' }, text: 'Fixture' };
+  });
+  const reminders = new SubscriptionReminders(database, trials, { sendMessage: deliver }, config.miniappUrl);
+  const restarted = new SubscriptionReminders(database, trials, { sendMessage: deliver }, config.miniappUrl);
+  while (await reminders.processNext(now)) { /* Drain scheduled reminders. */ }
+  expect(await database.client.subscriptionReminder.findFirst({ where: { subscriptionId: blocked } }))
+    .toMatchObject({ state: 'PENDING' });
+  while (await restarted.processNext(new Date(now.getTime() + 4_000))) { /* Drain the retry. */ }
+  expect(await database.client.subscriptionReminder.findFirst({ where: { subscriptionId: blocked } }))
+    .toMatchObject({ state: 'BLOCKED' });
+  expect(await database.client.subscriptionReminder.findFirst({ where: { subscriptionId: uncertain } }))
+    .toMatchObject({ state: 'UNKNOWN' });
+  expect(deliver.mock.calls.filter(([id]) => id === '125' || id === '126').map(([id]) => id).sort())
+    .toEqual(['125', '125', '126']);
 });

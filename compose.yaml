@@ -16,6 +16,13 @@ x-billing-env: &billing-env
   TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN-}
   REMNAWAVE_MAIN_SQUAD_UUID: ${REMNAWAVE_MAIN_SQUAD_UUID-}
 
+x-panel-env: &panel-env
+  REMNAWAVE_BASE_URL: ${REMNAWAVE_BASE_URL-https://dash.kalitka.stream}
+  REMNAWAVE_API_TOKEN: ${REMNAWAVE_API_TOKEN-}
+  REMNAWAVE_WHITE_SQUAD_UUID: ${REMNAWAVE_WHITE_SQUAD_UUID-}
+  WHITE_TRAFFIC_PACKAGE_BYTES: ${WHITE_TRAFFIC_PACKAGE_BYTES-}
+  WHITE_TRAFFIC_PACKAGE_PRICE_KOPECKS: ${WHITE_TRAFFIC_PACKAGE_PRICE_KOPECKS-}
+
 services:
   db:
     image: postgres:17-alpine
@@ -40,7 +47,7 @@ services:
     init: true
     command: ["node", "apps/api/dist/main.js"]
     environment:
-      <<: [*database-env, *billing-env]
+      <<: [*database-env, *billing-env, *panel-env]
     ports:
       - "127.0.0.1:3000:3000"
     depends_on:
@@ -60,9 +67,7 @@ services:
     command: ["node", "apps/api/dist/subscriptions/worker-main.js"]
     stop_grace_period: 100s
     environment:
-      <<: [*database-env, *billing-env]
-      REMNAWAVE_BASE_URL: ${REMNAWAVE_BASE_URL-https://dash.kalitka.stream}
-      REMNAWAVE_API_TOKEN: ${REMNAWAVE_API_TOKEN-}
+      <<: [*database-env, *billing-env, *panel-env]
     depends_on:
       migrate:
         condition: service_completed_successfully

@@ -1,9 +1,10 @@
 import { randomUUID } from 'node:crypto';
-import { HttpException, HttpStatus, NotFoundException, ServiceUnavailableException } from '@nestjs/common';
+import { ConflictException, HttpException, HttpStatus, NotFoundException, ServiceUnavailableException } from '@nestjs/common';
 import type { BillingOrder } from '@graphite/shared';
 import { DatabaseService } from '../database.service.js';
 import type { readBillingConfig } from '../env.js';
-import type { BillingCallback, Order, OrderState, Payment, Prisma } from '../generated/prisma/client.js';
+import type { BillingCallback, Order, OrderKind, OrderState, Payment, Prisma } from '../generated/prisma/client.js';
+import { WhiteAccess } from '../panel/white-access.js';
 import { TrialsService } from '../subscriptions/trials.service.js';
 import { lockUser } from '../users/users.service.js';
 import { formatKopecks, LINK_LIFETIME_MS, PLAN_DAYS, PLAN_DEVICES } from './billing-values.js';
@@ -38,6 +39,7 @@ function describe(order: StoredOrder): BillingOrder {
   const open = !order.hiddenAt && order.linkExpiresAt > new Date();
   return {
     id: order.id, state: order.state, amountKopecks: order.amountKopecks,
+    kind: order.kind,
     url: open && order.state === 'WAITING' ? order.linkUrl : null,
     deadline: order.linkExpiresAt.toISOString(),
     canCancel: open,
@@ -46,12 +48,16 @@ function describe(order: StoredOrder): BillingOrder {
 }
 
 export class BillingService {
+  private readonly white: WhiteAccess;
+
   constructor(
     private readonly database: DatabaseService,
     private readonly subscriptions: TrialsService,
     readonly config: BillingConfig,
     private readonly provider: Platega = new PlategaClient(config),
-  ) {}
+  ) {
+    this.white = new WhiteAccess(database);
+  }
 
   async overview(userId: string | undefined) {
     const order = userId ? await this.database.client.order.findFirst({
@@ -62,15 +68,27 @@ export class BillingService {
     return { priceKopecks: this.config.priceKopecks, order: visible?.canCancel ? visible : null };
   }
 
-  async start(userId: string, telegramId: number, replaces?: string): Promise<BillingOrder> {
+  async start(
+    userId: string, telegramId: number, replaces?: string, kind: OrderKind = 'SUBSCRIPTION',
+  ): Promise<BillingOrder> {
     const { order, created } = await this.database.client.$transaction(async (tx) => {
       await lockUser(tx, userId);
-      if (replaces && !await tx.order.findFirst({ where: { id: replaces, userId }, select: { id: true } })) {
-        throw new NotFoundException();
-      }
+      const replaced = replaces
+        ? await tx.order.findFirst({ where: { id: replaces, userId }, select: { kind: true } })
+        : null;
+      if (replaces && !replaced) throw new NotFoundException();
+      const orderKind = replaced?.kind ?? kind;
       const now = new Date();
       const current = await tx.order.findFirst({ where: { userId, hiddenAt: null }, include: { payment: true } });
       if (current && current.linkExpiresAt > now && current.id !== replaces) return { order: current, created: false };
+
+      const whitePackage = orderKind === 'TRAFFIC_PACKAGE' ? this.config.whitePackage : undefined;
+      if (orderKind === 'TRAFFIC_PACKAGE') {
+        if (!whitePackage) throw new NotFoundException();
+        if (!await this.subscriptions.confirmedAccess(userId, now, tx)) {
+          throw new ConflictException('Для покупки трафика нужна активная подписка.');
+        }
+      }
 
       const count = await tx.order.count({ where: { userId, createdAt: { gt: new Date(now.getTime() - orderWindowMs) } } });
       if (count >= hourlyLimit) {
@@ -80,7 +98,8 @@ export class BillingService {
 
       const id = randomUUID();
       const linkExpiresAt = new Date(now.getTime() + LINK_LIFETIME_MS);
-      const amount = formatKopecks(this.config.priceKopecks);
+      const amountKopecks = whitePackage?.priceKopecks ?? this.config.priceKopecks;
+      const amount = formatKopecks(amountKopecks);
       const requestBody = JSON.stringify({
         usageMode: 1, paymentMode: 1, paymentMethod: 2, currency: 'RUB',
         minAmount: amount, maxAmount: amount, orderId: id, payload: id,
@@ -88,8 +107,9 @@ export class BillingService {
       });
       const order = await tx.order.create({
         data: {
-          id, userId, telegramId: BigInt(telegramId), amountKopecks: this.config.priceKopecks,
-          days: PLAN_DAYS, devices: PLAN_DEVICES, mainSquadUuid: this.config.mainSquadUuid, trafficBytes: 0n,
+          id, userId, telegramId: BigInt(telegramId), amountKopecks, kind: orderKind,
+          days: whitePackage ? 0 : PLAN_DAYS, devices: PLAN_DEVICES, mainSquadUuid: this.config.mainSquadUuid,
+          trafficBytes: BigInt(whitePackage?.bytes ?? 0),
           idempotencyKey: randomUUID(), requestBody, linkExpiresAt, createdAt: now, nextCheckAt: now,
         },
         include: { payment: true },
@@ -383,15 +403,21 @@ export class BillingService {
   }
 
   private async apply(tx: Prisma.TransactionClient, order: StoredOrder, now: Date): Promise<Outcome> {
-    if (order.days !== PLAN_DAYS || order.devices !== PLAN_DEVICES || order.trafficBytes !== 0n) {
-      await this.notice(tx, order, 'access_unissued', 'Платёж подтверждён, условия заказа не позволяют выдать доступ');
-      return this.finish(tx, order, 'REVIEW', now);
-    }
     const appliedAt = new Date();
-    const accessExpiresAt = await this.subscriptions.applyPayment(
-      tx, order.userId, Number(order.telegramId), order.mainSquadUuid, appliedAt, order.days,
-    );
-    return this.finish(tx, order, 'PAID', appliedAt, { appliedAt, accessExpiresAt });
+    if (order.kind === 'TRAFFIC_PACKAGE') {
+      const subscription = await this.subscriptions.subscriptionId(tx, order.userId);
+      if (subscription && order.days === 0 && order.devices === PLAN_DEVICES &&
+          await this.white.addPackage(tx, subscription.id, order.telegramId, order.trafficBytes, appliedAt)) {
+        return this.finish(tx, order, 'PAID', appliedAt, { appliedAt });
+      }
+    } else if (order.days === PLAN_DAYS && order.devices === PLAN_DEVICES && order.trafficBytes === 0n) {
+      const accessExpiresAt = await this.subscriptions.applyPayment(
+        tx, order.userId, Number(order.telegramId), order.mainSquadUuid, appliedAt, order.days,
+      );
+      return this.finish(tx, order, 'PAID', appliedAt, { appliedAt, accessExpiresAt });
+    }
+    await this.notice(tx, order, 'access_unissued', 'Платёж подтверждён, условия заказа не позволяют выдать доступ');
+    return this.finish(tx, order, 'REVIEW', now);
   }
 
   async reportProvisioningFailure(tx: Prisma.TransactionClient, userId: string, confirmedUntil: Date | null) {
@@ -399,12 +425,21 @@ export class BillingService {
       where: { userId, accessExpiresAt: confirmedUntil ? { gt: confirmedUntil } : { not: null } },
     });
     const orders = pending.length ? pending : await tx.order.findMany({
-      where: { userId, appliedAt: { not: null }, accessExpiresAt: null },
+      where: { userId, kind: 'SUBSCRIPTION', appliedAt: { not: null }, accessExpiresAt: null },
       orderBy: { appliedAt: 'desc' },
       take: 1,
     });
     for (const order of orders) {
       await this.notice(tx, order, 'access_unissued', 'Оплата подтверждена, Remnawave пока не выдала доступ');
+    }
+  }
+
+  async reportWhiteFailure(tx: Prisma.TransactionClient, userId: string, issuedAt: Date | null) {
+    const orders = await tx.order.findMany({
+      where: { userId, kind: 'TRAFFIC_PACKAGE', appliedAt: issuedAt ? { gte: issuedAt } : { not: null } },
+    });
+    for (const order of orders) {
+      await this.notice(tx, order, 'access_unissued', 'Оплата подтверждена, Remnawave пока не выдала пакет трафика');
     }
   }
 

@@ -50,6 +50,8 @@ model Subscription {
   panelUserId        BigInt?    @unique @map("panel_user_id")
   subscriptionUrl    String?    @map("subscription_url")
   task               PanelTask?
+  whiteAccess        WhiteAccess?
+  reminders          SubscriptionReminder[]
 
   @@map("subscriptions")
 }
@@ -70,6 +72,51 @@ model PanelTask {
   @@map("panel_tasks")
 }
 
+model WhiteAccess {
+  subscriptionId String       @id @map("subscription_id") @db.Uuid
+  subscription   Subscription @relation(fields: [subscriptionId], references: [id])
+  telegramId     BigInt       @map("telegram_id")
+  targetBytes    BigInt       @map("target_bytes")
+  trialGranted   Boolean      @default(false) @map("trial_granted")
+  panelUserId    BigInt?      @unique @map("panel_user_id")
+  subscriptionUrl String?     @map("subscription_url")
+  expiresAt      DateTime?    @map("expires_at") @db.Timestamptz(3)
+  issuedAt       DateTime?    @map("issued_at") @db.Timestamptz(3)
+  revision       Int          @default(0)
+  nextAttemptAt  DateTime?    @map("next_attempt_at") @db.Timestamptz(3)
+  attempts       Int          @default(0)
+
+  @@index([nextAttemptAt])
+  @@map("white_access")
+}
+
+enum ReminderState {
+  PENDING
+  UNKNOWN
+  SENT
+  SKIPPED
+  BLOCKED
+}
+
+model SubscriptionReminder {
+  subscriptionId String        @map("subscription_id") @db.Uuid
+  subscription   Subscription  @relation(fields: [subscriptionId], references: [id])
+  expiresAt      DateTime      @map("expires_at") @db.Timestamptz(3)
+  days           Int
+  telegramId     BigInt        @map("telegram_id")
+  state          ReminderState @default(PENDING)
+  nextAttemptAt  DateTime      @map("next_attempt_at") @db.Timestamptz(3)
+
+  @@id([subscriptionId, expiresAt, days])
+  @@index([state, nextAttemptAt])
+  @@map("subscription_reminders")
+}
+
+enum OrderKind {
+  SUBSCRIPTION
+  TRAFFIC_PACKAGE
+}
+
 enum OrderState {
   CREATING
   WAITING
@@ -87,6 +134,7 @@ model Order {
   user            User       @relation(fields: [userId], references: [id])
   telegramId      BigInt     @map("telegram_id")
   amountKopecks   Int        @map("amount_kopecks")
+  kind            OrderKind  @default(SUBSCRIPTION)
   days            Int
   devices         Int
   mainSquadUuid   String     @map("main_squad_uuid") @db.Uuid

@@ -1,5 +1,6 @@
 import { Inject, Injectable, NotFoundException } from '@nestjs/common';
 import { BILLING, BillingService } from '../billing/billing.service.js';
+import { WhiteAccess } from '../panel/white-access.js';
 import { TrialsService } from '../subscriptions/trials.service.js';
 import { UsersService } from '../users/users.service.js';
 import { MINIAPP_CONFIG } from './miniapp-config.js';
@@ -10,17 +11,38 @@ export class MiniappService {
   constructor(
     private readonly users: UsersService,
     private readonly trials: TrialsService,
+    private readonly white: WhiteAccess,
     @Inject(BILLING) private readonly billing: BillingService | null,
     @Inject(MINIAPP_CONFIG) private readonly config: MiniappConfig,
   ) {}
 
   async status(telegramId: number) {
     const userId = await this.users.findByTelegramId(telegramId);
-    if (!this.billing) return this.trials.access(userId);
-    const [access, billing] = await Promise.all([
-      this.trials.access(userId), this.billing.overview(userId),
+    if (!this.billing && !this.config.whiteEnabled) return this.trials.access(userId);
+    const now = new Date();
+    const [access, billing, confirmed] = await Promise.all([
+      this.trials.access(userId, now), this.billing?.overview(userId) ?? null,
+      this.config.whiteEnabled && userId ? this.trials.confirmedAccess(userId, now) : null,
     ]);
-    return { access, billing };
+    if (!this.config.whiteEnabled) return { access, billing };
+
+    const status = confirmed ? await this.white.status(confirmed.id, now) : { status: 'unissued' as const };
+    const offer = this.billing?.config.whitePackage ?? null;
+    return { access, billing, white: { ...status, package: offer, canBuy: !!(confirmed && offer) } };
+  }
+
+  async whiteQuota(telegramId: number) {
+    if (!this.config.whiteEnabled) return { quota: null };
+    const userId = await this.users.findByTelegramId(telegramId);
+    const now = new Date();
+    const confirmed = userId ? await this.trials.confirmedAccess(userId, now) : null;
+    return { quota: confirmed ? await this.white.quota(confirmed.id, now) : null };
+  }
+
+  async buyWhitePackage(telegramId: number) {
+    if (!this.config.whiteEnabled || !this.billing?.config.whitePackage) throw new NotFoundException();
+    const userId = await this.users.ensureTelegramUser(telegramId);
+    return this.billing.start(userId, telegramId, undefined, 'TRAFFIC_PACKAGE');
   }
 
   async renewal(telegramId: number) {

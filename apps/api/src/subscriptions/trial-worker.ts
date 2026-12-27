@@ -66,7 +66,7 @@ export class TrialWorker {
 
       if (await this.tasks.finish(tx, task, outcome)) {
         if (account) {
-          await this.trials.confirm(tx, task.subscriptionId, task.expiresAt, account);
+          await this.trials.confirm(tx, task.subscriptionId, task.expiresAt, account, task.telegramId, !paid, now);
         } else if (outcome === 'FAILED') {
           await this.trials.fail(tx, task.subscriptionId);
         }

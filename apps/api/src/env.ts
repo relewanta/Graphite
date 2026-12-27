@@ -46,9 +46,22 @@ export function readMiniappUrl(env: NodeJS.ProcessEnv): string {
 }
 
 export function readMainSquadUuid(env: NodeJS.ProcessEnv): string {
-  const uuid = required(env, 'REMNAWAVE_MAIN_SQUAD_UUID').toLowerCase();
+  return squadUuid(env, 'REMNAWAVE_MAIN_SQUAD_UUID');
+}
+
+function squadUuid(env: NodeJS.ProcessEnv, name: string) {
+  const uuid = required(env, name).toLowerCase();
   if (!/^[\da-f]{8}-[\da-f]{4}-[1-8][\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/.test(uuid)) {
-    throw new Error('REMNAWAVE_MAIN_SQUAD_UUID must be a UUID.');
+    throw new Error(`${name} must be a UUID.`);
+  }
+  return uuid;
+}
+
+export function readWhiteSquadUuid(env: NodeJS.ProcessEnv) {
+  if (!env.REMNAWAVE_WHITE_SQUAD_UUID?.trim()) return null;
+  const uuid = squadUuid(env, 'REMNAWAVE_WHITE_SQUAD_UUID');
+  if (uuid === readMainSquadUuid(env)) {
+    throw new Error('REMNAWAVE_WHITE_SQUAD_UUID must differ from REMNAWAVE_MAIN_SQUAD_UUID.');
   }
   return uuid;
 }
@@ -73,7 +86,12 @@ export function readBillingConfig(env: NodeJS.ProcessEnv) {
   const enabled = env.BILLING_ENABLED || 'false';
   if (enabled === 'false') return null;
   if (enabled !== 'true') throw new Error('BILLING_ENABLED must be true or false.');
+  const whiteSquadUuid = readWhiteSquadUuid(env);
   return {
+    ...(whiteSquadUuid ? { whitePackage: {
+      bytes: positiveInteger(env, 'WHITE_TRAFFIC_PACKAGE_BYTES', Number.MAX_SAFE_INTEGER - 1_073_741_824),
+      priceKopecks: positiveInteger(env, 'WHITE_TRAFFIC_PACKAGE_PRICE_KOPECKS', 2_147_483_647),
+    } } : {}),
     baseUrl: env.PLATEGA_BASE_URL ? httpsOrigin(env, 'PLATEGA_BASE_URL') : 'https://api.payplatform.cc',
     merchantId: required(env, 'PLATEGA_MERCHANT_ID'),
     secret: required(env, 'PLATEGA_SECRET'),

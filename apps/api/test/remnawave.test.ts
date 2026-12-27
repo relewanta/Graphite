@@ -127,3 +127,78 @@ it('recovers paid access by finding and updating an account with an old expiry',
   expect(fetcher.mock.calls.map(([, options]) => options?.method)).toEqual(['GET', 'PATCH']);
   expect(JSON.parse(String(fetcher.mock.calls[1][1]?.body)).id).toBe(42);
 });
+
+const whiteSquad = 'c8c4095e-c53a-4b88-afcc-43a8cc37543b';
+const white = {
+  username: 'gw_56e53ade218246cfa3af5b1887d7e276', telegramId: 123n,
+  squadUuid: whiteSquad, expiresAt, limitBytes: 1_073_741_824n, panelUserId: null,
+};
+const whiteAccount = {
+  ...account, username: white.username, trafficLimitBytes: Number(white.limitBytes),
+  activeInternalSquads: [{ uuid: whiteSquad, name: 'White' }],
+};
+
+it('creates the white user with three HWID devices, a positive no-reset limit and only the white squad', async () => {
+  const fetcher = vi.fn<typeof fetch>()
+    .mockResolvedValueOnce(Response.json({ errorCode: 'A063' }, { status: 404 }))
+    .mockResolvedValueOnce(Response.json({ response: whiteAccount }, { status: 201 }));
+  const client = new RemnawaveClient('https://panel.example.test', 'fixture-token', fetcher);
+  expect(await client.provisionWhite(white)).toEqual({ id: 42, subscriptionUrl });
+  expect(JSON.parse(String(fetcher.mock.calls[1][1]?.body))).toMatchObject({
+    hwidDeviceLimit: 3, trafficLimitBytes: 1_073_741_824, trafficLimitStrategy: 'NO_RESET',
+    activeInternalSquads: [whiteSquad],
+  });
+});
+
+it('keeps three HWID devices on purchase and applies the same absolute target after a lost response', async () => {
+  const limitBytes = white.limitBytes + 10_737_418_240n;
+  const target = { ...white, limitBytes, panelUserId: 42n };
+  const applied = { ...whiteAccount, trafficLimitBytes: Number(limitBytes) };
+  const fetcher = vi.fn<typeof fetch>()
+    .mockResolvedValueOnce(Response.json({ response: whiteAccount }))
+    .mockRejectedValueOnce(new Error('connection lost'))
+    .mockResolvedValueOnce(Response.json({ response: applied }));
+  const client = new RemnawaveClient('https://panel.example.test', 'fixture-token', fetcher);
+  await expect(client.provisionWhite(target)).rejects.toMatchObject({ retryable: true });
+  await expect(client.provisionWhite(target)).resolves.toEqual({ id: 42, subscriptionUrl });
+  expect(fetcher.mock.calls.map(([, options]) => options?.method)).toEqual(['GET', 'PATCH', 'GET']);
+  expect(JSON.parse(String(fetcher.mock.calls[1][1]?.body))).toMatchObject({
+    hwidDeviceLimit: 3, trafficLimitBytes: Number(limitBytes),
+  });
+});
+
+it('extends an exhausted white account while suppressing automatic reactivation', async () => {
+  const expiry = new Date('2027-01-26T09:00:00Z');
+  const exhausted = {
+    ...whiteAccount, status: 'EXPIRED',
+    userTraffic: { ...whiteAccount.userTraffic, usedTrafficBytes: Number(white.limitBytes) },
+  };
+  const fetcher = vi.fn<typeof fetch>()
+    .mockResolvedValueOnce(Response.json({ response: exhausted }))
+    .mockResolvedValueOnce(Response.json({ response: { ...exhausted, expireAt: expiry.toISOString() } }));
+  const client = new RemnawaveClient('https://panel.example.test', 'fixture-token', fetcher);
+  await client.provisionWhite({ ...white, expiresAt: expiry, panelUserId: 42n });
+  const patch = JSON.parse(String(fetcher.mock.calls[1][1]?.body));
+  expect(patch).toMatchObject({ status: 'DISABLED', expireAt: expiry.toISOString(), hwidDeviceLimit: 3 });
+  expect(patch).not.toHaveProperty('trafficLimitBytes');
+});
+
+it('keeps white access disabled when a top-up still falls below the observed usage', async () => {
+  const limitBytes = white.limitBytes + 10_737_418_240n;
+  const exhausted = {
+    ...whiteAccount, status: 'LIMITED',
+    userTraffic: { ...whiteAccount.userTraffic, usedTrafficBytes: Number(limitBytes) },
+  };
+  const disabled = { ...exhausted, status: 'DISABLED' };
+  const fetcher = vi.fn<typeof fetch>()
+    .mockResolvedValueOnce(Response.json({ response: exhausted }))
+    .mockResolvedValueOnce(Response.json({ response: disabled }))
+    .mockResolvedValueOnce(Response.json({ response: { ...disabled, trafficLimitBytes: Number(limitBytes) } }));
+  const client = new RemnawaveClient('https://panel.example.test', 'fixture-token', fetcher);
+  await client.provisionWhite({ ...white, limitBytes, panelUserId: 42n });
+  expect(fetcher.mock.calls.map(([, options]) => options?.method)).toEqual(['GET', 'POST', 'PATCH']);
+  expect(String(fetcher.mock.calls[1][0])).toBe('https://panel.example.test/api/users/42/actions/disable');
+  expect(JSON.parse(String(fetcher.mock.calls[2][1]?.body))).toMatchObject({
+    status: 'DISABLED', trafficLimitBytes: Number(limitBytes), hwidDeviceLimit: 3,
+  });
+});

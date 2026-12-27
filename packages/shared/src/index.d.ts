@@ -11,6 +11,7 @@ export type AccessStatus = (TrialStatus & { paid?: boolean }) | { status: 'updat
 
 export interface BillingOrder {
   id: string;
+  kind: 'SUBSCRIPTION' | 'TRAFFIC_PACKAGE';
   state: 'CREATING' | 'WAITING' | 'CLOSING' | 'UNKNOWN' | 'CLOSED' | 'PAID' | 'REVIEW';
   amountKopecks: number;
   url: string | null;
@@ -19,7 +20,19 @@ export interface BillingOrder {
   transactionPending: boolean;
 }
 
+export interface WhiteStatus {
+  status: 'unissued' | 'updating' | 'issued';
+  subscriptionUrl?: string;
+  revision?: number;
+}
+
+export interface WhiteQuota {
+  remainingBytes: number;
+  limitBytes: number;
+}
+
 export interface MiniappStatus {
   access: AccessStatus;
+  white?: WhiteStatus & { package: { bytes: number; priceKopecks: number } | null; canBuy: boolean };
   billing: { priceKopecks: number; order: BillingOrder | null } | null;
 }
