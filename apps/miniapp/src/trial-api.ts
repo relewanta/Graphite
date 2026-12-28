@@ -36,6 +36,15 @@ async function request(initData: string, path: string, method: 'GET' | 'POST', c
   }
 }
 
+function isSafeHttpsUrl(value: string): boolean {
+  try {
+    const url = new URL(value);
+    return url.protocol === 'https:' && !url.username && !url.password;
+  } catch {
+    return false;
+  }
+}
+
 function access(body: unknown): AccessStatus {
   if (body && typeof body === 'object' && 'status' in body) {
     const { status } = body;
@@ -45,11 +54,9 @@ function access(body: unknown): AccessStatus {
     const paid = 'paid' in body && body.paid === true;
     if ('expiresAt' in body && typeof body.expiresAt === 'string' && Number.isFinite(Date.parse(body.expiresAt))) {
       if (status === 'expired') return { status, expiresAt: body.expiresAt, paid };
-      if (status === 'issued' && 'subscriptionUrl' in body && typeof body.subscriptionUrl === 'string') {
-        const url = URL.parse(body.subscriptionUrl);
-        if (url?.protocol === 'https:' && !url.username && !url.password) {
-          return { status, expiresAt: body.expiresAt, subscriptionUrl: body.subscriptionUrl, paid };
-        }
+      if (status === 'issued' && 'subscriptionUrl' in body && typeof body.subscriptionUrl === 'string' &&
+          isSafeHttpsUrl(body.subscriptionUrl)) {
+        return { status, expiresAt: body.expiresAt, subscriptionUrl: body.subscriptionUrl, paid };
       }
     }
   }
@@ -60,15 +67,13 @@ function order(body: unknown, check = false): BillingOrder {
   if (body && typeof body === 'object') {
     const data: Record<string, unknown> = Object.fromEntries(Object.entries(body));
     const { id, kind, state, amountKopecks, url, deadline, canCancel, transactionPending } = data;
-    const parsedUrl = typeof url === 'string' ? URL.parse(url) : null;
     if (
       (kind === 'SUBSCRIPTION' || kind === 'TRAFFIC_PACKAGE' || kind === 'DEVICE_ADDON' || kind === undefined) &&
       typeof id === 'string' && /^[a-f\d-]{36}$/i.test(id) &&
       (state === 'CREATING' || state === 'WAITING' || state === 'CLOSING' || state === 'UNKNOWN' ||
         state === 'CLOSED' || state === 'PAID' || state === 'REVIEW') &&
       typeof amountKopecks === 'number' && Number.isSafeInteger(amountKopecks) && amountKopecks > 0 &&
-      (url === null || (typeof url === 'string' && parsedUrl?.protocol === 'https:' &&
-        !parsedUrl.username && !parsedUrl.password)) &&
+      (url === null || (typeof url === 'string' && isSafeHttpsUrl(url))) &&
       (deadline === null || (typeof deadline === 'string' && Number.isFinite(Date.parse(deadline)))) &&
       typeof canCancel === 'boolean' && typeof transactionPending === 'boolean'
     ) return { id, kind: kind ?? 'SUBSCRIPTION', state, amountKopecks, url, deadline, canCancel, transactionPending };
@@ -85,15 +90,13 @@ function whiteStatus(value: unknown): MiniappStatus['white'] {
   if (value && typeof value === 'object') {
     const data: Record<string, unknown> = Object.fromEntries(Object.entries(value));
     const { status, subscriptionUrl, revision, package: offer, canBuy } = data;
-    const url = typeof subscriptionUrl === 'string' ? URL.parse(subscriptionUrl) : null;
     const whitePackage = offer && typeof offer === 'object' && 'bytes' in offer && positiveInteger(offer.bytes) &&
       'priceKopecks' in offer && positiveInteger(offer.priceKopecks)
       ? { bytes: offer.bytes, priceKopecks: offer.priceKopecks }
       : null;
     if ((status === 'unissued' || status === 'updating' || status === 'issued') && typeof canBuy === 'boolean' &&
         ((subscriptionUrl === undefined && revision === undefined) ||
-          (typeof subscriptionUrl === 'string' && url?.protocol === 'https:' && !url.username && !url.password &&
-            positiveInteger(revision))) &&
+          (typeof subscriptionUrl === 'string' && isSafeHttpsUrl(subscriptionUrl) && positiveInteger(revision))) &&
         (offer === null || whitePackage)) {
       return {
         status, canBuy, package: whitePackage,

@@ -1,0 +1,59 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { fetchStatus, MiniappError } from '../src/trial-api';
+
+const subscriptionUrl = 'https://example.test/subscription';
+const expiresAt = '2030-01-01T00:00:00Z';
+const responses = {
+  'main subscription': (url: string) => ({ status: 'issued', expiresAt, subscriptionUrl: url }),
+  'white subscription': (url: string) => ({
+    access: { status: 'available' },
+    billing: null,
+    white: { status: 'issued', subscriptionUrl: url, revision: 1, package: null, canBuy: false },
+  }),
+  'payment link': (url: string) => ({
+    access: { status: 'available' },
+    billing: {
+      priceKopecks: 100,
+      order: {
+        id: '00000000-0000-4000-8000-000000000001',
+        kind: 'SUBSCRIPTION',
+        state: 'WAITING',
+        deadline: expiresAt,
+        amountKopecks: 100,
+        url,
+        canCancel: true,
+        transactionPending: false,
+      },
+    },
+  }),
+};
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+});
+
+for (const [name, response] of Object.entries(responses)) {
+  describe(name, () => {
+    it('accepts HTTPS on a WebView without URL.parse', async () => {
+      vi.spyOn(URL, 'parse').mockImplementation(() => {
+        throw new TypeError('URL.parse is unavailable');
+      });
+      vi.stubGlobal('fetch', async () => Response.json(response(subscriptionUrl)));
+
+      await expect(fetchStatus('test')).resolves.toBeDefined();
+    });
+
+    it.each([
+      '/relative',
+      'https://[',
+      'http://example.test/subscription',
+      'https://user@example.test/subscription',
+      'https://:password@example.test/subscription',
+    ])('rejects %s', async (url) => {
+      vi.stubGlobal('fetch', async () => Response.json(response(url)));
+
+      await expect(fetchStatus('test')).rejects.toBeInstanceOf(MiniappError);
+    });
+  });
+}
