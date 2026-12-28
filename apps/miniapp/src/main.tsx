@@ -1,10 +1,12 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { createRoot } from 'react-dom/client';
 import { TrialScreen } from './trial-screen';
+import { syncTheme, type TelegramWebApp } from './theme';
+import './styles.css';
 
 declare global {
   interface Window {
-    Telegram?: { WebApp?: { initData: string; ready(): void } };
+    Telegram?: { WebApp?: TelegramWebApp };
   }
 }
 
@@ -15,12 +17,13 @@ if (!root) {
 
 const webApp = window.Telegram?.WebApp;
 const initData = webApp?.initData;
+syncTheme(webApp);
 const client = new QueryClient();
 
 createRoot(root).render(
   <QueryClientProvider client={client}>
-    <main>
-      <h1>Подписка Graphite</h1>
+    <main className="miniapp-shell mx-auto max-w-page">
+      <h1 className="m-0 mb-4 text-2xl font-bold tracking-tight">Подписка Graphite</h1>
       {initData ? <TrialScreen initData={initData} /> : <p>Откройте Graphite через кнопку бота в Telegram.</p>}
     </main>
   </QueryClientProvider>,

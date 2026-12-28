@@ -1,0 +1,34 @@
+@layer theme, base, components, utilities;
+@import "tailwindcss/theme.css" layer(theme);
+@import "@graphite/ui/theme.css";
+@import "tailwindcss/utilities.css" layer(utilities) source(none);
+
+@source "./";
+@source "../../../packages/ui/src";
+
+@layer base {
+  body {
+    margin: 0;
+    background: var(--background);
+    color: var(--foreground);
+    font-family: var(--graphite-font);
+  }
+
+  a {
+    color: var(--primary);
+  }
+}
+
+@layer components {
+  .miniapp-shell {
+    --page-padding: --spacing(4);
+    padding-block-start: calc(var(--page-padding) + max(env(safe-area-inset-top, 0px), var(--tg-safe-area-inset-top, 0px) + var(--tg-content-safe-area-inset-top, 0px)));
+    padding-block-end: calc(var(--page-padding) + max(env(safe-area-inset-bottom, 0px), var(--tg-safe-area-inset-bottom, 0px) + var(--tg-content-safe-area-inset-bottom, 0px)));
+    padding-inline-start: calc(var(--page-padding) + max(env(safe-area-inset-left, 0px), var(--tg-safe-area-inset-left, 0px) + var(--tg-content-safe-area-inset-left, 0px)));
+    padding-inline-end: calc(var(--page-padding) + max(env(safe-area-inset-right, 0px), var(--tg-safe-area-inset-right, 0px) + var(--tg-content-safe-area-inset-right, 0px)));
+  }
+
+  .access-highlight {
+    background: linear-gradient(135deg, var(--highlight), var(--highlight-end));
+  }
+}

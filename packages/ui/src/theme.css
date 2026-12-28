@@ -1,0 +1,93 @@
+@theme inline {
+  --font-sans: var(--graphite-font);
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-secondary-hover: var(--secondary-hover);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-border: var(--border);
+  --color-input: var(--input);
+  --color-ring: var(--ring);
+  --color-destructive: var(--destructive);
+  --color-highlight: var(--highlight);
+  --color-highlight-foreground: var(--highlight-foreground);
+  --color-highlight-end: var(--highlight-end);
+}
+
+@theme {
+  --spacing: 0.25rem;
+  --spacing-pixel: 1px;
+  --spacing-action: 2.75rem;
+  --container-page: 34rem;
+  --radius-md: 0.625rem;
+  --radius-lg: 0.875rem;
+  --radius-xl: 1.25rem;
+  --radius-control-xs: 0.625rem;
+  --radius-control-sm: 0.75rem;
+  --text-control-sm: 0.8rem;
+  --text-metric: 2.5rem;
+  --text-metric--line-height: 1.1;
+}
+
+@custom-variant dark (&:where([data-theme=dark], [data-theme=dark] *));
+
+@layer theme {
+  :root {
+    color-scheme: light;
+    --graphite-font: system-ui, sans-serif;
+    --background: #faf6f0;
+    --foreground: #271b15;
+    --card: #fffdfa;
+    --card-foreground: var(--foreground);
+    --primary: #a63b0d;
+    --primary-foreground: #fffafa;
+    --secondary: #f5e8dc;
+    --secondary-foreground: var(--foreground);
+    --secondary-hover: #eddfd3;
+    --muted: #f7ede3;
+    --muted-foreground: #625146;
+    --border: #d7c3b4;
+    --input: #a99586;
+    --ring: #a63b0d;
+    --destructive: #a32b31;
+    --highlight: #ffd190;
+    --highlight-end: #ffad69;
+    --highlight-foreground: #3a1c0c;
+  }
+
+  :root[data-theme='dark'] {
+    color-scheme: dark;
+    --background: #181412;
+    --foreground: #fff5eb;
+    --card: #281e19;
+    --card-foreground: var(--foreground);
+    --primary: #ffae79;
+    --primary-foreground: #30180c;
+    --secondary: #473027;
+    --secondary-foreground: var(--foreground);
+    --secondary-hover: #523a2f;
+    --muted: #332620;
+    --muted-foreground: #d9c0af;
+    --border: #604437;
+    --input: #9c7d6a;
+    --ring: #ffae79;
+    --destructive: #ffb0ac;
+    --highlight: #984015;
+    --highlight-end: #6b2910;
+    --highlight-foreground: #fff5eb;
+  }
+}
+
+@layer base {
+  :where([data-slot]) {
+    box-sizing: border-box;
+    border-style: solid;
+    border-width: 0;
+  }
+}

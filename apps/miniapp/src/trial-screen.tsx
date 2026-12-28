@@ -1,31 +1,14 @@
 import { useState } from 'react';
 import { useTrial } from './use-trial';
 import { MiniappError } from './trial-api';
+import { MainAccess } from './main-access';
+import { SubscriptionLink } from './subscription-link';
 
 const priceFormat = new Intl.NumberFormat('ru', { style: 'currency', currency: 'RUB' });
 const dateFormat = new Intl.DateTimeFormat('ru', { dateStyle: 'medium', timeStyle: 'short' });
 
 const gigabytes = 1_073_741_824;
 const trafficFormat = new Intl.NumberFormat('ru', { maximumFractionDigits: 2 });
-
-function Key({ url, label = 'Ссылка подписки' }: { url: string; label?: string }) {
-  const [message, setMessage] = useState('');
-  async function copy() {
-    try {
-      await navigator.clipboard.writeText(url);
-      setMessage('Ссылка скопирована.');
-    } catch {
-      setMessage('Не удалось скопировать ссылку. Выделите её и скопируйте вручную.');
-    }
-  }
-  return (
-    <>
-      <label>{label} <input type="url" readOnly value={url} /></label>
-      <button type="button" onClick={() => void copy()}>Скопировать ссылку</button>
-      <p role="status">{message}</p>
-    </>
-  );
-}
 
 export function TrialScreen({ initData }: { initData: string }) {
   const { trial, activation, expired, remaining, quota } = useTrial(initData);
@@ -48,30 +31,13 @@ export function TrialScreen({ initData }: { initData: string }) {
     <>
       {error && <p role="alert">{error instanceof MiniappError ? error.message : "Не удалось обновить данные. Попробуйте ещё раз."}</p>}
       {!state && <button type="button" onClick={() => void trial.refetch()}>Повторить запрос</button>}
-      {state?.status === 'available' && (
-        <>
-          <p>Пробный доступ на 3 дня. До 3 устройств, трафик без ограничений.</p>
-          <button type="button" disabled={activation.isPending} onClick={() => activation.mutate({ type: 'trial' })}>
-            Получить пробный доступ
-          </button>
-        </>
+      {state && (
+        <MainAccess access={state} busy={activation.isPending} onActivate={() => activation.mutate({ type: 'trial' })} />
       )}
-      {state?.status === 'updating' && <p role="status">Оплата подтверждена, доступ обновляется</p>}
-      {state?.status === 'pending' && <p role="status">Готовим ссылку подписки…</p>}
-      {state?.status === 'failed' && <p role="alert">Не удалось выдать пробный доступ. Обратитесь в поддержку.</p>}
-      {state?.status === 'issued' && Date.parse(state.expiresAt) > Date.now() && (
-        <>
-          <p>{state.paid ? "Доступ" : "Пробный доступ"} до {dateFormat.format(new Date(state.expiresAt))}.</p>
-          <Key url={state.subscriptionUrl} />
-        </>
-      )}
-      {(state?.status === 'expired' ||
-        (state?.status === 'issued' && Date.parse(state.expiresAt) <= Date.now())) &&
-        <p>{state.paid ? "Доступ закончился." : "Пробный доступ закончился."}</p>}
       {white && (white.canBuy || white.status !== 'unissued') && (
         <section aria-label="Белые списки">
           <h2>Белые списки</h2>
-          {white.subscriptionUrl && <Key url={white.subscriptionUrl} label="Ссылка для белых списков" />}
+          {white.subscriptionUrl && <SubscriptionLink url={white.subscriptionUrl} />}
           {white.subscriptionUrl && quota && <p>Осталось {trafficFormat.format(quota.remainingBytes / gigabytes)} из {trafficFormat.format(quota.limitBytes / gigabytes)} ГБ</p>}
           {white.status === 'updating' && <p role="status">Обновляем доступ к белым спискам…</p>}
           {white.canBuy && white.package && !order && (
