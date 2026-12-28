@@ -1,3 +1,6 @@
+import { readAdminConfig } from '../admin/auth.js';
+import { AdminTelegramWorker } from '../admin/telegram-worker.js';
+import { UsersService } from '../users/users.service.js';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { Api } from 'grammy';
 import { BillingService } from '../billing/billing.service.js';
@@ -12,6 +15,7 @@ import { TrialWorker } from './trial-worker.js';
 import { TrialsService } from './trials.service.js';
 
 let databaseUrl: string;
+let adminConfig: ReturnType<typeof readAdminConfig>;
 let billingConfig: ReturnType<typeof readBillingConfig>;
 let telegram: Api | undefined;
 let whiteSquadUuid: string | null;
@@ -21,6 +25,7 @@ try {
   databaseUrl = readDatabaseUrl(process.env);
   panel = readRemnawaveConfig(process.env);
   billingConfig = readBillingConfig(process.env);
+  adminConfig = readAdminConfig(process.env);
   whiteSquadUuid = readWhiteSquadUuid(process.env);
   if (billingConfig || process.env.TELEGRAM_BOT_TOKEN?.trim()) {
     telegram = new Api(readBotToken(process.env), { timeoutSeconds: 8 });
@@ -49,6 +54,26 @@ const billing = billingService && telegram
 const shutdown = new AbortController();
 process.once('SIGINT', () => shutdown.abort());
 process.once('SIGTERM', () => shutdown.abort());
+
+const adminTelegram = adminConfig && telegram
+  ? new AdminTelegramWorker(database, new UsersService(database),
+    new Api(readBotToken(process.env), { timeoutSeconds: 60 }), String(adminConfig.operatorId))
+  : null;
+
+const adminQueue = (async () => {
+  if (!adminTelegram) return;
+  while (!shutdown.signal.aborted) {
+    let processed = false;
+    try {
+      processed = await adminTelegram.processNext();
+    } catch {
+      console.error('Unable to process an admin Telegram task.');
+    }
+    await sleep(processed ? 50 : 250, undefined, { signal: shutdown.signal }).catch((error: unknown) => {
+      if (!shutdown.signal.aborted) throw error;
+    });
+  }
+})();
 
 try {
   while (!shutdown.signal.aborted) {
@@ -83,5 +108,7 @@ try {
     }
   }
 } finally {
+  shutdown.abort();
+  await adminQueue;
   await database.onApplicationShutdown();
 }

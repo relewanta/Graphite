@@ -1,12 +1,15 @@
+import { readAdminConfig } from './admin/auth.js';
 import { readBillingConfig, readBotToken, readDatabaseUrl, readMainSquadUuid, readRemnawaveConfig, readWhiteSquadUuid } from './env.js';
 import type { MiniappConfig } from './miniapp/miniapp-config.js';
 
 let databaseUrl: string;
+let adminConfig: ReturnType<typeof readAdminConfig>;
 let billingConfig: ReturnType<typeof readBillingConfig>;
 let miniappConfig: MiniappConfig;
 let white: (ReturnType<typeof readRemnawaveConfig> & { squadUuid: string }) | undefined;
 try {
   billingConfig = readBillingConfig(process.env);
+  adminConfig = readAdminConfig(process.env);
   databaseUrl = readDatabaseUrl(process.env);
   const squadUuid = readWhiteSquadUuid(process.env);
   if (squadUuid) white = { ...readRemnawaveConfig(process.env), squadUuid };
@@ -24,7 +27,7 @@ try {
     panel: new (await import('./panel/remnawave.js')).RemnawaveClient(white.baseUrl, white.token),
     squadUuid: white.squadUuid,
   };
-  const app = await createApp(databaseUrl, miniappConfig, billingConfig, undefined, whitePanel);
+  const app = await createApp(databaseUrl, miniappConfig, billingConfig, undefined, whitePanel, adminConfig);
   app.enableShutdownHooks();
   await app.listen(3000, '0.0.0.0');
 } catch {

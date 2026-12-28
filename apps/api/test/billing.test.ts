@@ -1,4 +1,4 @@
-import { createHmac, randomUUID } from 'node:crypto';
+import { createHash, createHmac, randomUUID } from 'node:crypto';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { GrammyError } from 'grammy';
@@ -37,6 +37,14 @@ const config = {
   whitePackage: { bytes: packageBytes, priceKopecks: packagePrice },
   priceKopecks: 100, devicePriceKopecks: 100, adminTelegramId: 99, retryWindowMs: 120_000,
   miniappUrl: 'https://graphite.example.test', mainSquadUuid: '56e53ade-2182-46cf-a3af-5b1887d7e276',
+};
+const admin = {
+  key: Buffer.alloc(32, 1),
+  host: 'admin.example.test',
+  origin: 'https://admin.example.test',
+  operatorId: config.adminTelegramId,
+  miniappUrl: config.miniappUrl,
+  squad: config.mainSquadUuid,
 };
 const botToken = 'test-bot-token';
 const schema = `graphite_billing_${randomUUID().replaceAll('-', '')}`;
@@ -114,8 +122,9 @@ beforeAll(async () => {
   trials = new TrialsService(database, tasks);
   billing = new BillingService(database, trials, config, provider);
   app = await createApp(databaseUrl, { botToken, mainSquadUuid: config.mainSquadUuid, whiteEnabled: true },
-    config, provider, { panel: whitePanel, squadUuid: whiteSquad });
+    config, provider, { panel: whitePanel, squadUuid: whiteSquad }, admin);
   await app.listen(0, '127.0.0.1');
+  admin.host = new URL(await app.getUrl()).host;
 }, 30_000);
 
 afterAll(async () => {
@@ -384,6 +393,48 @@ it('has the operator report unknown settlement without keeping an invoice visibl
     .toMatchObject({ result: 'UNKNOWN:UNAVAILABLE' });
   expect((await start(108)).id).not.toBe(order.id);
   expect(await database.client.billingNotice.count({ where: { orderId: order.id } })).toBe(0);
+});
+
+it('audits both admin actions and preserves an unknown settlement until it is verified', async () => {
+  const order = await start(140);
+  const link = await linkFor(order);
+  const token = 'a'.repeat(43);
+  const csrf = 'csrf-fixture';
+  await database.client.adminAccount.create({
+    data: { login: 'operator-test', passwordHash: 'unused', totpSecret: 'unused', lastStep: 0 },
+  });
+  await database.client.adminSession.create({
+    data: { login: 'operator-test', tokenHash: createHash('sha256').update(token).digest('hex'),
+      expiresAt: new Date(Date.now() + 60_000), csrf },
+  });
+  async function operate(action: string, confirmed = true, supplied = csrf) {
+    return fetch(`${await app.getUrl()}/api/admin/orders/${order.id}/${action}`, {
+      method: 'POST', headers: {
+        Host: admin.host, Origin: admin.origin, 'Content-Type': 'application/json',
+        Cookie: `__Host-graphite-admin=${token}`, 'X-CSRF-Token': supplied,
+      }, body: JSON.stringify({ confirmed }),
+    });
+  }
+  expect((await operate('close', false)).status).toBe(400);
+  expect((await operate('close', true, 'wrong')).status).toBe(403);
+  provider.getLink.mockRejectedValueOnce(new PlategaError('unavailable', true));
+  const unknown = await operate('close');
+  expect(unknown.status).toBe(200);
+  expect(await unknown.json()).toEqual({ state: 'UNKNOWN', unavailable: true });
+  const stored = await database.client.order.findUniqueOrThrow({ where: { id: order.id } });
+  expect(stored.hiddenAt).not.toBeNull();
+  expect(stored.nextCheckAt).not.toBeNull();
+  expect(link.active).toBe(true);
+  link.active = false;
+  const rechecked = await operate('recheck');
+  expect(rechecked.status).toBe(200);
+  expect(await rechecked.json()).toEqual({ state: 'CLOSED', unavailable: false });
+  expect(await database.client.billingAudit.findMany({
+    where: { orderId: order.id }, orderBy: { createdAt: 'asc' }, select: { actor: true, action: true, result: true },
+  })).toEqual([
+    { actor: 'operator-test', action: 'close', result: 'UNKNOWN:UNAVAILABLE' },
+    { actor: 'operator-test', action: 'recheck', result: 'CLOSED' },
+  ]);
 });
 
 it('does not apply a confirmed payment with the wrong amount and alerts the operator once', async () => {
@@ -765,4 +816,36 @@ it('keeps the paid limit until the renewal starts and retries only the unfinishe
   expect(await database.client.whiteAccess.findUniqueOrThrow({ where: { subscriptionId: id } }))
     .toMatchObject({ deviceLimit: 3, deviceResetRevision: 1, nextAttemptAt: null });
   expect(mainPanel.resetDevices).toHaveBeenCalledTimes(1);
+});
+
+it('preserves both a manual grant and a confirmed renewal when they contend for the user lock', async () => {
+  const telegramId = 39_141;
+  const expiry = new Date(Date.now() + 86_400_000);
+  const subscriptionId = await issuedTrial(telegramId, expiry);
+  const order = await start(telegramId);
+  const link = await linkFor(order);
+  const payment = consume(link, 'CONFIRMED');
+  expect((await callback(link, payment)).ok).toBe(true);
+  const { userId } = await database.client.subscription.findUniqueOrThrow({ where: { id: subscriptionId } });
+
+  let releasePayment: () => void = () => {};
+  let enteredPayment: () => void = () => {};
+  const entered = new Promise<void>((resolve) => { enteredPayment = resolve; });
+  const held = new Promise<void>((resolve) => { releasePayment = resolve; });
+  provider.transaction.mockImplementationOnce(async () => {
+    enteredPayment();
+    await held;
+    return payment;
+  });
+  const processing = processCallbacks(order.id);
+  await entered;
+  const grant = database.client.$transaction(async (tx) => {
+    await tx.$queryRaw`SELECT 1 FROM pg_advisory_xact_lock(hashtextextended(${userId}::text, 0))`;
+    return trials.grantDays(tx, userId, telegramId, config.mainSquadUuid, new Date(), 2);
+  });
+  releasePayment();
+  await Promise.all([processing, grant]);
+  expect(await database.client.subscription.findUniqueOrThrow({ where: { id: subscriptionId } })).toMatchObject({
+    paidUntil: new Date(expiry.getTime() + 32 * 86_400_000), expiresAt: expiry,
+  });
 });

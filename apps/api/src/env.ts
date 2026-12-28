@@ -82,6 +82,10 @@ function positiveInteger(env: NodeJS.ProcessEnv, name: string, maximum = Number.
   return number;
 }
 
+export function readOperatorTelegramId(env: NodeJS.ProcessEnv) {
+  return positiveInteger(env, 'BILLING_ADMIN_TELEGRAM_ID');
+}
+
 export function readBillingConfig(env: NodeJS.ProcessEnv) {
   const enabled = env.BILLING_ENABLED || 'false';
   if (enabled === 'false') return null;
@@ -101,7 +105,7 @@ export function readBillingConfig(env: NodeJS.ProcessEnv) {
     merchantId: required(env, 'PLATEGA_MERCHANT_ID'),
     secret: required(env, 'PLATEGA_SECRET'),
     priceKopecks, devicePriceKopecks,
-    adminTelegramId: positiveInteger(env, 'BILLING_ADMIN_TELEGRAM_ID'),
+    adminTelegramId: readOperatorTelegramId(env),
     retryWindowMs: env.PLATEGA_IDEMPOTENCY_WINDOW_SECONDS
       ? 1_000 * positiveInteger(env, 'PLATEGA_IDEMPOTENCY_WINDOW_SECONDS', 86_400 * 365)
       : 0,

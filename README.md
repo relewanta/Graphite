@@ -31,7 +31,9 @@
 |---|---|
 | Проверка API и базы | `http://localhost:3000/health` |
 | Miniapp | `https://my.kalitka.stream` |
-| Админка (профиль `dev`) | `http://localhost:5174` |
+| Админка | `https://admin.kalitka.stream` |
+
+Настройка входа, аккаунта и ручные проверки админки описаны в [этапе 6](docs/STAGE6.md).
 
 Для остановки используйте `docker compose down`. Данные PostgreSQL сохраняются в именованном томе.
 

@@ -16,8 +16,9 @@ COPY packages/shared/package.json packages/shared/
 RUN pnpm install --frozen-lockfile
 
 COPY . .
-RUN pnpm --filter @graphite/api build && pnpm --filter @graphite/miniapp build
+RUN pnpm --filter @graphite/api build && pnpm --filter @graphite/miniapp build && pnpm --filter @graphite/admin build
 
 FROM caddy:2-alpine AS gateway
 COPY Caddyfile /etc/caddy/Caddyfile
 COPY --from=workspace /workspace/apps/miniapp/dist/ /srv/
+COPY --from=workspace /workspace/apps/admin/dist/ /srv-admin/

@@ -24,7 +24,7 @@ const firstRequestGraceMs = 15_000;
 const orderWindowMs = 3_600_000;
 const hourlyLimit = 5;
 type StoredOrder = Order & { payment: Payment | null };
-type Action = 'recheck' | 'close';
+export type OperatorAction = 'recheck' | 'close';
 type Outcome = { order: StoredOrder; unavailable?: boolean };
 
 function backoff(attempts: number): number {
@@ -207,9 +207,19 @@ export class BillingService {
     return order.hiddenAt ? order : this.save(tx, order, { hiddenAt: now, nextCheckAt: now });
   }
 
-  async operate(id: string, action: Action): Promise<{ state: OrderState; unavailable: boolean }> {
+  async operate(id: string, action: OperatorAction): Promise<{ state: OrderState; unavailable: boolean }> {
     const result = await this.sync(id, action);
     return { state: result.order.state, unavailable: !!result.unavailable };
+  }
+
+  async operateAs(id: string, action: OperatorAction, actor: string) {
+    try {
+      const result = await this.sync(id, action, undefined, undefined, actor);
+      return { state: result.order.state, unavailable: !!result.unavailable };
+    } catch (error) {
+      await this.database.client.billingAudit.create({ data: { orderId: id, action, actor, result: 'ERROR' } });
+      throw error;
+    }
   }
 
   async processCallback(event: BillingCallback): Promise<void> {
@@ -228,7 +238,7 @@ export class BillingService {
     return true;
   }
 
-  private async sync(id: string, action: Action = 'recheck', event?: BillingCallback, dueAt?: Date): Promise<Outcome> {
+  private async sync(id: string, action: OperatorAction = 'recheck', event?: BillingCallback, dueAt?: Date, actor?: string): Promise<Outcome> {
     const db = this.database.client;
     const identity = await db.order.findUnique({ where: { id }, select: { userId: true } });
     if (!identity) throw new NotFoundException();
@@ -253,6 +263,9 @@ export class BillingService {
         if (!queued?.nextCheckAt || queued.attempts !== event.attempts) return { order };
       }
       const result = await this.reconcile(tx, order, action, first, event);
+      if (actor) await tx.billingAudit.create({
+        data: { orderId: id, action, actor, result: result.unavailable ? `${result.order.state}:UNAVAILABLE` : result.order.state },
+      });
       if (event) {
         const reported = event.body && typeof event.body === 'object' && 'status' in event.body
           ? event.body.status : null;
@@ -274,7 +287,7 @@ export class BillingService {
   }
 
   private async reconcile(
-    tx: Prisma.TransactionClient, order: StoredOrder, action: Action, first: boolean, event?: BillingCallback,
+    tx: Prisma.TransactionClient, order: StoredOrder, action: OperatorAction, first: boolean, event?: BillingCallback,
   ): Promise<Outcome> {
     const now = new Date();
     const expired = order.linkExpiresAt <= now;

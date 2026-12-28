@@ -40,12 +40,13 @@ export class TrialWorker {
       let account: PanelAccount | undefined;
       let outcome: 'DONE' | 'FAILED' | Date = 'FAILED';
       const {
-        paidUntil, panelUserId, expiresAt, deviceLimit, deviceResetRevision, confirmedResetRevision,
+        paidUntil, manualUntil, panelUserId, expiresAt, deviceLimit, deviceResetRevision, confirmedResetRevision,
       } = await this.trials.provisioningTarget(task.subscriptionId, tx);
       const paid = paidUntil !== null;
-      if (paid || task.expiresAt > now) {
+      const extension = paid || manualUntil !== null;
+      if (extension || task.expiresAt > now) {
         try {
-          if (paid) {
+          if (extension) {
             if (!this.panel.provisionPaid) throw new Error('Paid provisioning is unavailable.');
             const updated = await this.panel.provisionPaid(task, panelUserId, deviceLimit);
             if (panelUserId !== null && confirmedResetRevision < deviceResetRevision) {
@@ -59,7 +60,7 @@ export class TrialWorker {
           outcome = 'DONE';
         } catch (error) {
           const reason = error instanceof PanelError ? error.message : 'Unexpected panel error.';
-          if (paid || !(error instanceof PanelError) || error.retryable) {
+          if (extension || !(error instanceof PanelError) || error.retryable) {
             const delay = Math.min(5_000 * 2 ** (task.attempts - 1), 300_000);
             outcome = new Date(now.getTime() + delay);
           }

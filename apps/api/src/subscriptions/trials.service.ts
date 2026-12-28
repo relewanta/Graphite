@@ -13,6 +13,13 @@ export function paidExpiry(now: Date, previous: Date | null, days: number): Date
   return new Date(Math.max(now.getTime(), previous?.getTime() ?? 0) + days * 86_400_000);
 }
 
+export function accessGrantExpiry(now: Date, confirmed: Date | null, paid: Date | null, manual: Date | null, days: number) {
+  const latest = new Date(Math.max(confirmed?.getTime() ?? 0, paid?.getTime() ?? 0, manual?.getTime() ?? 0));
+  return paidExpiry(now, latest, days);
+}
+
+export const gigabytesToBytes = (gigabytes: number) => BigInt(gigabytes) * 1_073_741_824n;
+
 @Injectable()
 export class TrialsService {
   private readonly white: WhiteAccess;
@@ -42,7 +49,7 @@ export class TrialsService {
     const subscription = userId
       ? await this.database.client.subscription.findUnique({ where: { userId } })
       : null;
-    if (subscription?.paidUntil && subscription.state === 'PENDING') {
+    if ((subscription?.paidUntil || subscription?.manualUntil) && subscription.state === 'PENDING') {
       return { status: 'updating' };
     }
     return { ...this.describe(subscription, now), ...(subscription?.paidUntil ? { paid: true } : {}) };
@@ -59,11 +66,15 @@ export class TrialsService {
     return tx.subscription.findUnique({ where: { userId }, select: { id: true } });
   }
 
+  async issuedSubscriptionId(tx: Prisma.TransactionClient, userId: string) {
+    return (await tx.subscription.findFirst({ where: { userId, panelUserId: { not: null } }, select: { id: true } }))?.id;
+  }
+
   provisioningTarget(subscriptionId: string, tx: Prisma.TransactionClient = this.database.client) {
     return tx.subscription.findUniqueOrThrow({
       where: { id: subscriptionId },
       select: {
-        userId: true, paidUntil: true, panelUserId: true, expiresAt: true,
+        userId: true, paidUntil: true, manualUntil: true, panelUserId: true, expiresAt: true,
         deviceLimit: true, deviceResetRevision: true, confirmedResetRevision: true,
       },
     });
@@ -156,6 +167,31 @@ export class TrialsService {
     await this.tasks.refreshPaid(tx, subscription.id, now);
   }
 
+  async grantDays(tx: Prisma.TransactionClient, userId: string, telegramId: number, squad: string, now: Date, days: number) {
+    const current = await tx.subscription.findUnique({ where: { userId } });
+    if (!current?.panelUserId) throw new ConflictException('Сначала пользователь должен получить доступ.');
+    const expiry = accessGrantExpiry(now, current.expiresAt, current.paidUntil, current.manualUntil, days);
+    await tx.subscription.update({
+      where: { userId },
+      data: current.paidUntil ? { paidUntil: expiry, state: 'PENDING' } : { manualUntil: expiry, state: 'PENDING' },
+    });
+    await this.tasks.enqueuePaid(tx, current.id, telegramId, squad, expiry, now);
+    return { previous: current.paidUntil ?? current.manualUntil ?? current.expiresAt, target: expiry };
+  }
+
+  async operatorAccess(userId: string, now: Date) {
+    const access = await this.database.client.subscription.findUnique({
+      where: { userId },
+      select: { id: true, state: true, expiresAt: true, paidUntil: true, manualUntil: true, panelUserId: true, confirmedDeviceLimit: true },
+    });
+    if (!access) return null;
+    const { id, panelUserId, ...status } = access;
+    return {
+      id, ...status, issued: panelUserId !== null,
+      active: panelUserId !== null && !!access.expiresAt && access.expiresAt > now,
+    };
+  }
+
   async applyPayment(
     tx: Prisma.TransactionClient,
     userId: string,
@@ -165,7 +201,8 @@ export class TrialsService {
     days: number,
   ): Promise<Date> {
     const existing = await tx.subscription.findUnique({ where: { userId } });
-    const paidUntil = paidExpiry(now, existing?.paidUntil ?? existing?.expiresAt ?? null, days);
+    const paidUntil = accessGrantExpiry(now, existing?.expiresAt ?? null, existing?.paidUntil ?? null,
+      existing?.manualUntil ?? null, days);
     const subscription = await tx.subscription.upsert({
       where: { userId },
       create: { userId, paidUntil },

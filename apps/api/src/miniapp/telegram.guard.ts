@@ -1,12 +1,13 @@
 import { Inject, Injectable, UnauthorizedException } from '@nestjs/common';
 import type { CanActivate, ExecutionContext } from '@nestjs/common';
-import { verifyTelegramUser } from '../bot/init-data.js';
+import { verifiedTelegramProfile } from '../bot/init-data.js';
 import { MINIAPP_CONFIG } from './miniapp-config.js';
 import type { MiniappConfig } from './miniapp-config.js';
 
 export interface MiniappRequest {
   headers: { authorization?: string };
   telegramId: number;
+  telegramProfile: NonNullable<ReturnType<typeof verifiedTelegramProfile>>;
 }
 
 @Injectable()
@@ -19,14 +20,15 @@ export class TelegramGuard implements CanActivate {
       .setHeader('Cache-Control', 'no-store');
     const request = http.getRequest<MiniappRequest>();
     const authorization = request.headers.authorization;
-    const id = authorization?.startsWith('tma ')
-      ? verifyTelegramUser(authorization.slice(4), this.config.botToken)
+    const profile = authorization?.startsWith('tma ')
+      ? verifiedTelegramProfile(authorization.slice(4), this.config.botToken)
       : undefined;
-    if (id === undefined) {
+    if (!profile) {
       throw new UnauthorizedException('Open the miniapp again from Telegram.');
     }
 
-    request.telegramId = id;
+    request.telegramProfile = profile;
+    request.telegramId = profile.id;
     return true;
   }
 }

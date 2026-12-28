@@ -10,7 +10,7 @@ export class MiniappController {
 
   @Get()
   status(@Req() request: MiniappRequest) {
-    return this.miniapp.status(request.telegramId);
+    return this.miniapp.status(request.telegramId, request.telegramProfile);
   }
 
   @Get('white-traffic')

@@ -33,10 +33,15 @@ model User {
 model AuthIdentity {
   provider   String
   externalId String @map("external_id")
+  username   String?
+  usernameSeenAt DateTime? @map("username_seen_at") @db.Timestamptz(3)
+  blockedAt DateTime? @map("blocked_at") @db.Timestamptz(3)
+  chatStatusAt DateTime? @map("chat_status_at") @db.Timestamptz(3)
   userId     String @map("user_id") @db.Uuid
   user       User   @relation(fields: [userId], references: [id])
 
   @@id([provider, externalId])
+  @@index([provider, username])
   @@map("auth_identities")
 }
 
@@ -46,6 +51,7 @@ model Subscription {
   user               User       @relation(fields: [userId], references: [id])
   state              TrialState @default(PENDING)
   expiresAt          DateTime?  @map("expires_at") @db.Timestamptz(3)
+  manualUntil        DateTime?  @map("manual_until") @db.Timestamptz(3)
   paidUntil          DateTime?  @map("paid_until") @db.Timestamptz(3)
   panelUserId        BigInt?    @unique @map("panel_user_id")
   subscriptionUrl    String?    @map("subscription_url")
@@ -233,7 +239,105 @@ model BillingAudit {
   orderId   String   @map("order_id") @db.Uuid
   action    String
   result    String
+  actor     String @default("CLI")
   createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
 
   @@map("audit_log")
+}
+
+model AdminAccount {
+  login String @id
+  passwordHash String @map("password_hash")
+  totpSecret String @map("totp_secret")
+  lastStep Int @map("last_step")
+  revision Int @default(0)
+  sessions AdminSession[]
+
+  @@map("admin_accounts")
+}
+
+model AdminSession {
+  tokenHash String @id @map("token_hash")
+  login String
+  account AdminAccount @relation(fields: [login], references: [login], onDelete: Cascade)
+  csrf String
+  expiresAt DateTime @map("expires_at") @db.Timestamptz(3)
+
+  @@index([expiresAt])
+  @@map("admin_sessions")
+}
+
+model AdminLoginAttempt {
+  id BigInt @id @default(autoincrement())
+  ip String
+  login String
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  @@index([ip, createdAt])
+  @@index([login, createdAt])
+  @@index([createdAt])
+  @@map("admin_login_attempts")
+}
+
+model AdminAudit {
+  id String @id @default(uuid()) @db.Uuid
+  actor String
+  action String
+  target String
+  result String
+  detail Json?
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  @@index([createdAt])
+  @@map("admin_audit")
+}
+
+model AdminNotification {
+  id String @id @default(uuid()) @db.Uuid
+  text String
+  nextAt DateTime @default(now()) @map("next_at") @db.Timestamptz(3)
+  attempts Int @default(0)
+  state String @default("PENDING")
+
+  @@index([state, nextAt])
+  @@map("admin_notifications")
+}
+
+model Broadcast {
+  id String @id @db.Uuid
+  actor String
+  payload Json
+  audience String
+  mediaType String? @map("media_type")
+  media Bytes?
+  fileId String? @map("file_id")
+  testState String? @map("test_state")
+  testNextAt DateTime? @map("test_next_at") @db.Timestamptz(3)
+  launchedAt DateTime? @map("launched_at") @db.Timestamptz(3)
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  deliveries BroadcastDelivery[]
+
+  @@index([testState, testNextAt])
+  @@map("broadcasts")
+}
+
+model BroadcastDelivery {
+  broadcastId String @map("broadcast_id") @db.Uuid
+  broadcast Broadcast @relation(fields: [broadcastId], references: [id], onDelete: Cascade)
+  chatId String @map("chat_id")
+  state String @default("PENDING")
+  nextAt DateTime @default(now()) @map("next_at") @db.Timestamptz(3)
+  reason String?
+
+  @@id([broadcastId, chatId])
+  @@index([state, nextAt])
+  @@index([chatId])
+  @@map("broadcast_deliveries")
+}
+
+model AdminSendLimit {
+  key String @id
+  nextAt DateTime @map("next_at") @db.Timestamptz(3)
+
+  @@map("admin_send_limits")
 }

@@ -3,11 +3,11 @@ import { createHmac, timingSafeEqual } from 'node:crypto';
 const MAX_AGE_SECONDS = 3_600;
 const MAX_CLOCK_SKEW_SECONDS = 30;
 
-export function verifyTelegramUser(
+export function verifiedTelegramProfile(
   initData: string,
   botToken: string,
   nowSeconds = Math.floor(Date.now() / 1000),
-): number | undefined {
+): { id: number; username: string | null; observedAt: Date } | undefined {
   const params = new URLSearchParams(initData);
   if (new Set(params.keys()).size !== params.size) {
     return;
@@ -38,7 +38,12 @@ export function verifyTelegramUser(
       user && typeof user === 'object' && 'id' in user &&
       typeof user.id === 'number' && Number.isSafeInteger(user.id) && user.id > 0
     ) {
-      return user.id;
+      return {
+        id: user.id,
+        username: 'username' in user && typeof user.username === 'string' && /^[a-z0-9_]{1,32}$/i.test(user.username)
+          ? user.username : null,
+        observedAt: new Date(Number(authDate) * 1_000),
+      };
     }
   } catch {
     return;

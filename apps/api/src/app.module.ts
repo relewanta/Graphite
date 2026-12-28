@@ -1,3 +1,9 @@
+import { BillingOperatorViews } from './billing/operator-views.js';
+import { AdminController, AdminGuard, AdminLoginController } from './admin/admin.controller.js';
+import { AdminAuth } from './admin/auth.js';
+import type { AdminConfig } from './admin/auth.js';
+import { Broadcasts } from './admin/broadcasts.js';
+import { AdminOperations } from './admin/operations.js';
 import 'reflect-metadata';
 import { Module } from '@nestjs/common';
 import { NestFactory } from '@nestjs/core';
@@ -18,8 +24,8 @@ import { TrialsService } from './subscriptions/trials.service.js';
 import { UsersService } from './users/users.service.js';
 
 @Module({
-  controllers: [HealthController, MiniappController, PlategaController],
-  providers: [MiniappService, PanelTasks, TrialsService, UsersService],
+  controllers: [HealthController, MiniappController, PlategaController, AdminLoginController, AdminController],
+  providers: [MiniappService, PanelTasks, TrialsService, UsersService, AdminGuard],
 })
 class AppModule {}
 
@@ -29,11 +35,25 @@ export function createApp(
   billingConfig: BillingConfig | null = null,
   provider?: Platega,
   whitePanel?: { panel: WhitePanel; squadUuid: string },
+  adminConfig: AdminConfig | null = null,
 ) {
   return NestFactory.create(
     {
       module: AppModule,
       providers: [
+        {
+          provide: AdminAuth, inject: [DatabaseService],
+          useFactory: (database: DatabaseService) => new AdminAuth(database, adminConfig),
+        },
+        {
+          provide: Broadcasts, inject: [DatabaseService, UsersService],
+          useFactory: (database: DatabaseService, users: UsersService) => new Broadcasts(database, users, adminConfig?.miniappUrl ?? '', String(adminConfig?.operatorId ?? '')),
+        },
+        {
+          provide: AdminOperations, inject: [DatabaseService, UsersService, TrialsService, WhiteAccess, BILLING],
+          useFactory: (database: DatabaseService, users: UsersService, trials: TrialsService, white: WhiteAccess, billing: BillingService | null) =>
+            new AdminOperations(database, users, trials, white, billing, new BillingOperatorViews(database, trials, white), !!miniappConfig.whiteEnabled),
+        },
         { provide: MINIAPP_CONFIG, useValue: miniappConfig },
         {
           provide: WhiteAccess,

@@ -1,0 +1,45 @@
+main {
+  max-width: 46rem;
+  margin: 0 auto;
+  padding: 0 0.75rem;
+  overflow-wrap: anywhere;
+}
+
+form,
+fieldset {
+  display: grid;
+  gap: 0.5rem;
+  min-inline-size: 0;
+  margin-block: 0.75rem;
+}
+
+label > input,
+label > select {
+  display: block;
+}
+
+input,
+select,
+button,
+textarea {
+  box-sizing: border-box;
+  max-width: 100%;
+  min-height: 2rem;
+  font: inherit;
+}
+
+textarea {
+  width: 100%;
+}
+
+pre {
+  white-space: pre-wrap;
+}
+
+nav ul {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.25rem;
+  padding: 0;
+  list-style: none;
+}

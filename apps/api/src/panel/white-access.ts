@@ -60,6 +60,32 @@ export class WhiteAccess {
     return true;
   }
 
+  async grantGigabytes(tx: Prisma.TransactionClient, subscriptionId: string, telegramId: bigint, bytes: bigint, now: Date) {
+    const previous = await tx.whiteAccess.findUnique({ where: { subscriptionId }, select: { targetBytes: true } });
+    if (!await this.addPackage(tx, subscriptionId, telegramId, bytes, now)) return null;
+    const before = previous?.targetBytes ?? 0n;
+    return { previous: before.toString(), target: (before + bytes).toString() };
+  }
+
+  async lastConfirmation(subscriptionId: string) {
+    const row = await this.database.client.whiteAccess.findUnique({
+      where: { subscriptionId }, select: { issuedAt: true },
+    });
+    return row?.issuedAt ?? null;
+  }
+
+  async operatorQuota(subscriptionId: string, now: Date) {
+    const row = await this.database.client.whiteAccess.findUnique({
+      where: { subscriptionId },
+      select: { targetBytes: true, deviceLimit: true, panelUserId: true, nextAttemptAt: true },
+    });
+    if (!row) return null;
+    return {
+      targetBytes: row.targetBytes.toString(), deviceLimit: row.panelUserId ? row.deviceLimit : null,
+      pending: row.nextAttemptAt !== null, quota: await this.quota(subscriptionId, now),
+    };
+  }
+
   async devicesPending(subscriptionId: string, limit: number, resetRevision: number): Promise<boolean> {
     const row = await this.database.client.whiteAccess.findUnique({
       where: { subscriptionId }, select: { panelUserId: true, deviceLimit: true, deviceResetRevision: true },

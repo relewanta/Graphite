@@ -16,8 +16,10 @@ export class MiniappService {
     @Inject(MINIAPP_CONFIG) private readonly config: MiniappConfig,
   ) {}
 
-  async status(telegramId: number) {
-    const userId = await this.users.findByTelegramId(telegramId);
+  async status(telegramId: number, profile?: { username: string | null; observedAt: Date }) {
+    const userId = profile
+      ? await this.users.observeTelegram(telegramId, profile.username, profile.observedAt)
+      : await this.users.findByTelegramId(telegramId);
     if (!this.billing && !this.config.whiteEnabled) return this.trials.access(userId);
     const now = new Date();
     const [access, billing, confirmed] = await Promise.all([
