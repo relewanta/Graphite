@@ -62,6 +62,13 @@ export class TrialsService {
     }).then((active) => active?.expiresAt ? { ...active, expiresAt: active.expiresAt } : null);
   }
 
+  async activeAccessUsers(now: Date) {
+    const active = await this.database.client.subscription.findMany({
+      where: { expiresAt: { gt: now }, panelUserId: { not: null } }, select: { userId: true },
+    });
+    return active.map(({ userId }) => userId);
+  }
+
   subscriptionId(tx: Prisma.TransactionClient, userId: string) {
     return tx.subscription.findUnique({ where: { userId }, select: { id: true } });
   }

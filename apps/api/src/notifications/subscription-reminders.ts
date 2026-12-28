@@ -31,6 +31,12 @@ export class SubscriptionReminders {
     private readonly miniappUrl: string,
   ) {}
 
+  async stalled(overdue: Date) {
+    return !!await this.database.client.subscriptionReminder.findFirst({
+      where: { state: 'PENDING', nextAttemptAt: { lte: overdue } }, select: { subscriptionId: true },
+    });
+  }
+
   async processNext(now = new Date()): Promise<boolean> {
     const candidate = await this.database.client.subscriptionReminder.findFirst({
       where: { state: 'PENDING', nextAttemptAt: { lte: now } },

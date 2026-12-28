@@ -2,6 +2,7 @@ import { readAdminConfig } from '../admin/auth.js';
 import { AdminTelegramWorker } from '../admin/telegram-worker.js';
 import { UsersService } from '../users/users.service.js';
 import { setTimeout as sleep } from 'node:timers/promises';
+import { writeFile } from 'node:fs/promises';
 import { Api } from 'grammy';
 import { BillingService } from '../billing/billing.service.js';
 import { BillingWorker } from '../billing/billing-worker.js';
@@ -48,9 +49,7 @@ const worker = new TrialWorker(
   database, tasks, subscriptions, client,
   billingService?.reportProvisioningFailure.bind(billingService),
 );
-const billing = billingService && telegram
-  ? new BillingWorker(database, billingService, telegram)
-  : null;
+const billing = billingService ? new BillingWorker(database, billingService) : null;
 const shutdown = new AbortController();
 process.once('SIGINT', () => shutdown.abort());
 process.once('SIGTERM', () => shutdown.abort());
@@ -62,6 +61,7 @@ const adminTelegram = adminConfig && telegram
 
 const adminQueue = (async () => {
   if (!adminTelegram) return;
+  let markedAt = 0;
   while (!shutdown.signal.aborted) {
     let processed = false;
     try {
@@ -69,13 +69,26 @@ const adminQueue = (async () => {
     } catch {
       console.error('Unable to process an admin Telegram task.');
     }
+    markedAt = await markProgress('/tmp/graphite-admin-heartbeat', markedAt);
     await sleep(processed ? 50 : 250, undefined, { signal: shutdown.signal }).catch((error: unknown) => {
       if (!shutdown.signal.aborted) throw error;
     });
   }
 })();
 
+async function markProgress(path: string, previous: number) {
+  const now = Date.now();
+  if (now - previous < 15_000) return previous;
+  try {
+    await writeFile(path, '', { mode: 0o600 });
+  } catch {
+    console.error('Unable to record worker progress.');
+  }
+  return now;
+}
+
 try {
+  let markedAt = 0;
   while (!shutdown.signal.aborted) {
     let processed = false;
     try {
@@ -98,6 +111,7 @@ try {
     } catch {
       console.error('Unable to process a subscription reminder.');
     }
+    markedAt = await markProgress('/tmp/graphite-worker-heartbeat', markedAt);
     if (processed) continue;
     try {
       await sleep(1_000, undefined, { signal: shutdown.signal });

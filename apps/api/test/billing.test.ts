@@ -16,7 +16,7 @@ const { PanelTasks }: typeof import('../src/panel/panel-tasks.js') = await impor
 const { TrialsService }: typeof import('../src/subscriptions/trials.service.js') = await import(dist + 'subscriptions/trials.service.js');
 const { TrialWorker }: typeof import('../src/subscriptions/trial-worker.js') = await import(dist + 'subscriptions/trial-worker.js');
 const { BillingService }: typeof import('../src/billing/billing.service.js') = await import(dist + 'billing/billing.service.js');
-const { BillingWorker }: typeof import('../src/billing/billing-worker.js') = await import(dist + 'billing/billing-worker.js');
+const { BillingNoticeSender }: typeof import('../src/billing/billing-worker.js') = await import(dist + 'billing/billing-worker.js');
 const { PlategaError }: typeof import('../src/billing/platega.js') = await import(dist + 'billing/platega.js');
 
 const { WhiteAccess }: typeof import('../src/panel/white-access.js') = await import(dist + 'panel/white-access.js');
@@ -343,7 +343,7 @@ it('persists concurrent callbacks, provisions without trial after a restart and 
     await processCallbacks(order.id);
     expect(await database.client.billingNotice.count({ where: { orderId: order.id, kind } })).toBe(1);
   }
-  const dispatcher = new BillingWorker(database, billing, { sendMessage });
+  const dispatcher = new BillingNoticeSender(database, { sendMessage });
   for (let i = 0; i < 10; i++) await dispatcher.process();
   expect(sendMessage.mock.calls.filter(([, message]) => String(message).includes(order.id))).toEqual([
     ['99', expect.stringContaining('PARTIALLY_REFUNDED')],
@@ -371,6 +371,20 @@ it('alerts once for a confirmed payment when provisioning keeps failing while it
   expect(await database.client.billingNotice.findMany({ where: { orderId: order.id } }))
     .toMatchObject([{ kind: 'access_unissued', telegramId: 99n }]);
   expect((await (await request(115)).json()).access).toEqual({ status: 'updating' });
+});
+
+it('detects an overdue paid issue independently of worker attempts and queues one notice per order', async () => {
+  const order = await start(148);
+  consume(await linkFor(order), 'CONFIRMED');
+  expect((await billing.operate(order.id, 'recheck')).state).toBe('PAID');
+  const paid = await database.client.order.findUniqueOrThrow({ where: { id: order.id } });
+  const deadline = paid.appliedAt!.getTime() + 600_000;
+  await billing.reportOverdueAccess(new Date(deadline - 1));
+  expect(await database.client.billingNotice.count({ where: { orderId: order.id } })).toBe(0);
+
+  await Promise.all([billing.reportOverdueAccess(new Date(deadline)), billing.reportOverdueAccess(new Date(deadline))]);
+  expect(await database.client.billingNotice.findMany({ where: { orderId: order.id } }))
+    .toMatchObject([{ kind: 'access_unissued', telegramId: 99n }]);
 });
 
 it('has the operator report unknown settlement without keeping an invoice visible', async () => {
@@ -551,6 +565,25 @@ async function issuedTrial(telegramId: number, expiresAt: Date) {
   });
   return task.subscriptionId;
 }
+
+it('holds the paid package alert until access is active and skips an already confirmed package', async () => {
+  const telegramId = 149;
+  const subscriptionId = await issuedTrial(telegramId, new Date(Date.now() + 60_000));
+  const order: BillingOrder = await (await request(telegramId, '/white-traffic/package')).json();
+  consume(await linkFor(order), 'CONFIRMED');
+  expect((await billing.operate(order.id, 'recheck')).state).toBe('PAID');
+  const paid = await database.client.order.findUniqueOrThrow({ where: { id: order.id } });
+  const overdue = new Date(paid.appliedAt!.getTime() + 600_000);
+
+  await billing.reportOverdueAccess(overdue);
+  expect(await database.client.billingNotice.count({ where: { orderId: order.id } })).toBe(0);
+  await database.client.subscription.update({ where: { id: subscriptionId }, data: { expiresAt: new Date(overdue.getTime() + 60_000) } });
+  await database.client.whiteAccess.update({
+    where: { subscriptionId }, data: { issuedAt: overdue, nextAttemptAt: null, panelUserId: BigInt(telegramId + 10_000) },
+  });
+  await billing.reportOverdueAccess(overdue);
+  expect(await database.client.billingNotice.count({ where: { orderId: order.id } })).toBe(0);
+});
 
 it('shares the invoice slot across products, preserves the package on replacement, and credits both late callbacks once', async () => {
   const telegramId = 121;

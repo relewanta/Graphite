@@ -60,6 +60,13 @@ export class PanelTasks {
     });
   }
 
+  async stalled(overdue: Date) {
+    return !!await this.database.client.panelTask.findFirst({
+      where: { state: 'PENDING', OR: [{ nextAttemptAt: { lte: overdue } }, { attempts: { gte: 5 } }] },
+      select: { id: true },
+    });
+  }
+
   async prepareTrialExpiry(tx: Prisma.TransactionClient, id: string, now: Date): Promise<void> {
     await tx.panelTask.updateMany({
       where: { id, state: 'PENDING', expiresAt: null },

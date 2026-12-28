@@ -24,6 +24,7 @@ const firstRequestGraceMs = 15_000;
 const orderWindowMs = 3_600_000;
 const hourlyLimit = 5;
 type StoredOrder = Order & { payment: Payment | null };
+type AccessOrder = Pick<Order, 'userId' | 'kind' | 'deviceTermEndsAt' | 'accessExpiresAt'>;
 export type OperatorAction = 'recheck' | 'close';
 type Outcome = { order: StoredOrder; unavailable?: boolean };
 
@@ -236,6 +237,69 @@ export class BillingService {
     if (!order) return false;
     await this.sync(order.id, 'recheck', undefined, now);
     return true;
+  }
+
+  async reportOverdueAccess(now: Date) {
+    const overdue = new Date(now.getTime() - 600_000);
+    const scopes: Prisma.OrderWhereInput[] = [{ OR: [
+      { accessExpiresAt: { gt: now } }, { kind: 'DEVICE_ADDON', deviceTermEndsAt: { gt: now } },
+    ] }];
+    if (this.config.whitePackage) {
+      const activeUsers = await this.subscriptions.activeAccessUsers(now);
+      for (let offset = 0; offset < activeUsers.length; offset += 500) {
+        scopes.push({ kind: 'TRAFFIC_PACKAGE', userId: { in: activeUsers.slice(offset, offset + 500) } });
+      }
+    }
+    for (const scope of scopes) await this.reportOverdueOrders(now, overdue, scope);
+  }
+
+  private async reportOverdueOrders(now: Date, overdue: Date, scope: Prisma.OrderWhereInput) {
+    const candidates = await this.database.client.order.findMany({
+      where: {
+        ...scope,
+        appliedAt: { lte: overdue }, payment: { status: 'CONFIRMED' }, notices: { none: { kind: 'access_unissued' } },
+      },
+      select: { id: true, userId: true, kind: true, deviceTermEndsAt: true, accessExpiresAt: true, appliedAt: true },
+    });
+    for (const candidate of candidates) {
+      if (!candidate.appliedAt || !await this.overdueIssue(this.database.client, candidate, candidate.appliedAt, now)) continue;
+      await this.database.client.$transaction(async (tx) => {
+        await lockUser(tx, candidate.userId);
+        const order = await tx.order.findUnique({
+          where: { id: candidate.id, payment: { status: 'CONFIRMED' }, notices: { none: { kind: 'access_unissued' } } },
+        });
+        if (!order?.appliedAt || order.appliedAt > overdue) return;
+        const issue = await this.overdueIssue(tx, order, order.appliedAt, now);
+        if (issue) await this.notice(tx, order, 'access_unissued', `Оплата подтверждена, ${issue}`);
+      });
+    }
+  }
+
+  private async overdueIssue(tx: Prisma.TransactionClient, order: AccessOrder, appliedAt: Date, now: Date) {
+    const subscription = await this.subscriptions.subscriptionId(tx, order.userId);
+    if (!subscription) return 'подписка не найдена';
+    const access = await this.subscriptions.confirmedAccess(order.userId, now, tx);
+    if (order.accessExpiresAt && order.accessExpiresAt > now && (!access || access.expiresAt < order.accessExpiresAt)) {
+      return 'Remnawave пока не выдала основной доступ';
+    }
+    if (!access) return null;
+    const white = this.config.whitePackage ? await this.white.fulfillment(subscription.id, tx) : null;
+    if (order.kind === 'TRAFFIC_PACKAGE') {
+      return !white?.issuedAt || white.issuedAt < appliedAt ? 'Remnawave пока не выдала пакет трафика' : null;
+    }
+    if (this.config.whitePackage && order.accessExpiresAt && order.accessExpiresAt > now &&
+        (!white?.expiresAt || white.expiresAt < order.accessExpiresAt)) {
+      return 'Remnawave пока не подтвердила срок белого аккаунта';
+    }
+    if (order.kind !== 'DEVICE_ADDON' || !order.deviceTermEndsAt || order.deviceTermEndsAt <= appliedAt) return null;
+    const newerAddOn = await tx.order.findFirst({
+      where: { userId: order.userId, kind: 'DEVICE_ADDON', appliedAt: { gt: appliedAt } }, select: { id: true },
+    });
+    if (newerAddOn) return null;
+    const terms = await this.subscriptions.deviceTerms(order.userId, now, tx);
+    if (terms.updating) return 'Remnawave пока не обновила основной лимит устройств';
+    return this.config.whitePackage && (white?.deviceLimit !== terms.limit || white.deviceResetRevision !== terms.resetRevision)
+      ? 'Remnawave пока не обновила лимит белого аккаунта' : null;
   }
 
   private async sync(id: string, action: OperatorAction = 'recheck', event?: BillingCallback, dueAt?: Date, actor?: string): Promise<Outcome> {

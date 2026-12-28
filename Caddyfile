@@ -1,4 +1,9 @@
 {$MINIAPP_URL} {
+	handle /api/health {
+		rewrite * /health
+		reverse_proxy api:3000
+	}
+
 	handle /api/admin/* {
 		respond 404
 	}

@@ -40,7 +40,7 @@ interface PanelEndpoint {
 }
 
 export class PanelError extends Error {
-  constructor(endpoint: PanelEndpoint, message: string, readonly retryable: boolean) {
+  constructor(endpoint: PanelEndpoint, message: string, readonly retryable: boolean, readonly status?: number) {
     super(`${endpoint.method} ${endpoint.path}: ${message}`);
   }
 }
@@ -51,6 +51,17 @@ export class RemnawaveClient implements TrialPanel, WhitePanel {
     private readonly token: string,
     private readonly fetcher: typeof fetch = fetch,
   ) {}
+
+  async availability(): Promise<'ok' | 'unavailable' | 'authorization'> {
+    try {
+      // The authenticated lookup also validates the response when this reserved name does not exist.
+      await this.findUser('graphite_monitor_probe', 4_000);
+      return 'ok';
+    } catch (error) {
+      return error instanceof PanelError && (error.status === 401 || error.status === 403)
+        ? 'authorization' : 'unavailable';
+    }
+  }
 
   async findTrial(trial: ClaimedTrial): Promise<PanelAccount | null> {
     return this.lookup(trial, true);
@@ -311,6 +322,7 @@ export class RemnawaveClient implements TrialPanel, WhitePanel {
       endpoint,
       `Remnawave returned HTTP ${status}.`,
       status === 408 || status === 429 || status >= 500,
+      status,
     );
   }
 }

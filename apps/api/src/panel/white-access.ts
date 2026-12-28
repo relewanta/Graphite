@@ -74,6 +74,19 @@ export class WhiteAccess {
     return row?.issuedAt ?? null;
   }
 
+  async stalled(overdue: Date) {
+    return !!await this.database.client.whiteAccess.findFirst({
+      where: { nextAttemptAt: { not: null }, OR: [{ nextAttemptAt: { lte: overdue } }, { attempts: { gte: 5 } }] },
+      select: { subscriptionId: true },
+    });
+  }
+
+  async fulfillment(subscriptionId: string, tx: Prisma.TransactionClient) {
+    return tx.whiteAccess.findUnique({
+      where: { subscriptionId }, select: { expiresAt: true, issuedAt: true, deviceLimit: true, deviceResetRevision: true },
+    });
+  }
+
   async operatorQuota(subscriptionId: string, now: Date) {
     const row = await this.database.client.whiteAccess.findUnique({
       where: { subscriptionId },

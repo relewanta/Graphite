@@ -15,6 +15,31 @@ export class AdminTelegramWorker {
     private readonly api: Telegram, private readonly ownerId: string,
   ) {}
 
+  async stalled(overdue: Date, now: Date) {
+    const limits = await this.db.client.adminSendLimit.findMany({ where: { nextAt: { gt: now } }, select: { key: true } });
+    const limited = new Set(limits.map(({ key }) => key));
+    if (limited.has('global')) return false;
+    if (!limited.has(`chat:${this.ownerId}`)) {
+      const ownerTasks = await Promise.all([
+        this.db.client.adminNotification.findFirst({
+          where: { state: allowedState, nextAt: { lte: overdue } }, select: { id: true },
+        }),
+        this.db.client.broadcast.findFirst({
+          where: { testState: allowedState, testNextAt: { lte: overdue } }, select: { id: true },
+        }),
+      ]);
+      if (ownerTasks.some(Boolean)) return true;
+    }
+    const throttled = [...limited].filter((key) => key.startsWith('chat:')).map((key) => key.slice(5));
+    return !!await this.db.client.broadcastDelivery.findFirst({
+      where: {
+        state: allowedState, nextAt: { lte: overdue }, chatId: { notIn: throttled },
+        broadcast: { OR: [{ mediaType: null }, { fileId: { not: null } }] },
+      },
+      select: { broadcastId: true },
+    });
+  }
+
   async processNext(now = new Date()) {
     const task = await this.claim(now);
     if (!task) return false;

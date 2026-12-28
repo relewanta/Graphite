@@ -1,0 +1,12 @@
+[Unit]
+Description=Graphite encrypted PostgreSQL backup to Telegram
+After=docker.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/Graphite
+StateDirectory=graphite-stage7
+StateDirectoryMode=0700
+UMask=0077
+ExecStart=/bin/bash /opt/Graphite/ops/backup.sh
+TimeoutStartSec=35min

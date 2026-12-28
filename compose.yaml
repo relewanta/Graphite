@@ -1,6 +1,11 @@
 x-workspace-image: &workspace-image
   image: graphite-workspace:local
   pull_policy: never
+x-logging: &logging
+  driver: local
+  options:
+    max-size: "10m"
+    max-file: "5"
 x-database-env: &database-env
   DATABASE_URL: ${DATABASE_URL:-postgresql://graphite:${POSTGRES_PASSWORD}@db:5432/graphite}
 
@@ -31,6 +36,7 @@ x-panel-env: &panel-env
 services:
   db:
     image: postgres:17-alpine
+    logging: *logging
     restart: unless-stopped
     environment:
       POSTGRES_DB: graphite
@@ -45,6 +51,7 @@ services:
       retries: 15
   api:
     <<: *workspace-image
+    logging: *logging
     restart: unless-stopped
     build:
       context: .
@@ -60,6 +67,7 @@ services:
         condition: service_completed_successfully
   migrate:
     <<: *workspace-image
+    logging: *logging
     command: ["pnpm", "db:migrate:deploy"]
     environment: *database-env
     depends_on:
@@ -67,6 +75,7 @@ services:
         condition: service_healthy
   worker:
     <<: *workspace-image
+    logging: *logging
     restart: unless-stopped
     init: true
     command: ["node", "apps/api/dist/subscriptions/worker-main.js"]
@@ -78,6 +87,7 @@ services:
         condition: service_completed_successfully
   bot:
     <<: *workspace-image
+    logging: *logging
     restart: unless-stopped
     init: true
     command: ["node", "apps/api/dist/bot/main.js"]
@@ -88,7 +98,37 @@ services:
     depends_on:
       migrate:
         condition: service_completed_successfully
+  billing-notices:
+    <<: *workspace-image
+    logging: *logging
+    restart: unless-stopped
+    init: true
+    command: ["node", "apps/api/dist/billing/notice-main.js"]
+    environment:
+      <<: [*database-env, *billing-env]
+      REMNAWAVE_WHITE_SQUAD_UUID: ${REMNAWAVE_WHITE_SQUAD_UUID-}
+      WHITE_TRAFFIC_PACKAGE_BYTES: ${WHITE_TRAFFIC_PACKAGE_BYTES-}
+      WHITE_TRAFFIC_PACKAGE_PRICE_KOPECKS: ${WHITE_TRAFFIC_PACKAGE_PRICE_KOPECKS-}
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+  ops:
+    <<: *workspace-image
+    logging: *logging
+    profiles: ["ops"]
+    init: true
+    entrypoint: ["node", "apps/api/dist/operations/main.js"]
+    environment:
+      <<: *database-env
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN-}
+      BILLING_ADMIN_TELEGRAM_ID: ${BILLING_ADMIN_TELEGRAM_ID-}
+      BILLING_ENABLED: ${BILLING_ENABLED:-false}
+      REMNAWAVE_BASE_URL: ${REMNAWAVE_BASE_URL-https://dash.kalitka.stream}
+      REMNAWAVE_API_TOKEN: ${REMNAWAVE_API_TOKEN-}
+      STAGE7_WHITE_ENABLED: ${REMNAWAVE_WHITE_SQUAD_UUID:+true}
+      STAGE7_ADMIN_ENABLED: ${ADMIN_TOTP_ENCRYPTION_KEY:+true}
   caddy:
+    logging: *logging
     restart: unless-stopped
     build:
       context: .
@@ -106,12 +146,14 @@ services:
       - api
   miniapp:
     <<: *workspace-image
+    logging: *logging
     profiles: ["dev"]
     command: ["pnpm", "--filter", "@graphite/miniapp", "dev"]
     ports:
       - "127.0.0.1:5173:5173"
   admin:
     <<: *workspace-image
+    logging: *logging
     profiles: ["dev"]
     command: ["pnpm", "--filter", "@graphite/admin", "dev"]
     ports:
