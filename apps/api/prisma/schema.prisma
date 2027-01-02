@@ -66,8 +66,38 @@ model Subscription {
   devicesToRemove    Int        @default(0) @map("devices_to_remove")
   reductionVersion   Int        @default(0) @map("reduction_version")
   deviceChanges      DeviceChange[]
+  accessOperations   AccessOperation[]
 
   @@map("subscriptions")
+}
+
+enum AccessOperationStep {
+  DETACH
+  MAIN_REVOKE
+  MAIN_RESET
+  WHITE_LOOKUP
+  WHITE_REVOKE
+  WHITE_RESET
+}
+
+model AccessOperation {
+  id              String              @id @db.Uuid
+  subscriptionId  String              @map("subscription_id") @db.Uuid
+  subscription    Subscription        @relation(fields: [subscriptionId], references: [id])
+  step            AccessOperationStep
+  deviceId        String?             @map("device_id")
+  hwid            String?
+  attachedAt      DateTime?           @map("attached_at") @db.Timestamptz(3)
+  whiteUserId     BigInt?             @map("white_user_id")
+  whitePreviousUrl String?            @map("white_previous_url")
+  createdAt       DateTime            @default(now()) @map("created_at") @db.Timestamptz(3)
+  completedAt     DateTime?           @map("completed_at") @db.Timestamptz(3)
+  nextAttemptAt   DateTime            @default(now()) @map("next_attempt_at") @db.Timestamptz(3)
+  attempts        Int                 @default(0)
+
+  @@index([subscriptionId, createdAt])
+  @@index([completedAt, nextAttemptAt])
+  @@map("access_operations")
 }
 
 model DeviceChange {
@@ -107,7 +137,7 @@ model WhiteAccess {
   subscriptionUrl String?     @map("subscription_url")
   expiresAt      DateTime?    @map("expires_at") @db.Timestamptz(3)
   issuedAt       DateTime?    @map("issued_at") @db.Timestamptz(3)
-  deviceLimit    Int          @default(3) @map("device_limit")
+  deviceLimit    Int          @default(0) @map("device_limit")
   deviceResetRevision Int     @default(0) @map("device_reset_revision")
   revision       Int          @default(0)
   deliveryFailures Int        @default(0) @map("delivery_failures")

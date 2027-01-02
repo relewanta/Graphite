@@ -3,10 +3,11 @@ import type { WhiteQuota, WhiteStatus } from '@graphite/shared';
 import { queueAdminNotification } from '../admin/telegram-worker.js';
 import { DatabaseService } from '../database.service.js';
 import type { Prisma } from '../generated/prisma/client.js';
+import { pendingRotation } from '../subscriptions/access-operations.js';
 import type { TrialsService } from '../subscriptions/trials.service.js';
 import { lockUser } from '../users/users.service.js';
 import { PanelError } from './remnawave.js';
-import type { WhitePanel } from './remnawave.js';
+import type { RemnawaveClient, WhitePanel } from './remnawave.js';
 
 const trialBytes = 1_073_741_824n;
 const maxLimitBytes = BigInt(Number.MAX_SAFE_INTEGER);
@@ -84,27 +85,39 @@ export class WhiteAccess {
 
   async fulfillment(subscriptionId: string, tx: Prisma.TransactionClient) {
     return tx.whiteAccess.findUnique({
-      where: { subscriptionId }, select: { expiresAt: true, issuedAt: true, deviceLimit: true, deviceResetRevision: true },
+      where: { subscriptionId }, select: { expiresAt: true, issuedAt: true },
     });
   }
 
   async operatorQuota(subscriptionId: string, now: Date) {
     const row = await this.database.client.whiteAccess.findUnique({
       where: { subscriptionId },
-      select: { targetBytes: true, deviceLimit: true, panelUserId: true, nextAttemptAt: true },
+      select: { targetBytes: true, nextAttemptAt: true },
     });
     if (!row) return null;
     return {
-      targetBytes: row.targetBytes.toString(), deviceLimit: row.panelUserId ? row.deviceLimit : null,
+      targetBytes: row.targetBytes.toString(),
       pending: row.nextAttemptAt !== null, quota: await this.quota(subscriptionId, now),
     };
   }
 
-  async devicesPending(subscriptionId: string, limit: number, resetRevision: number): Promise<boolean> {
-    const row = await this.database.client.whiteAccess.findUnique({
-      where: { subscriptionId }, select: { panelUserId: true, deviceLimit: true, deviceResetRevision: true },
+  async connectionTarget(tx: Prisma.TransactionClient, subscriptionId: string, panel: Pick<RemnawaveClient, 'connectionAccount'>) {
+    const row = await tx.whiteAccess.findUnique({ where: { subscriptionId } });
+    if (!row) return null;
+    const identity = { username: username(subscriptionId), telegramId: row.telegramId };
+    const account = await panel.connectionAccount(identity, row.panelUserId);
+    if (!account && row.panelUserId !== null) throw new Error('White account missing.');
+    return account;
+  }
+
+  async rotateConnection(tx: Prisma.TransactionClient, subscriptionId: string, panel: Pick<RemnawaveClient, 'rotateConnection'>,
+    id: bigint, previousUrl: string) {
+    const row = await tx.whiteAccess.findUniqueOrThrow({ where: { subscriptionId } });
+    const updated = await panel.rotateConnection({ username: username(subscriptionId), telegramId: row.telegramId }, id, previousUrl);
+    await tx.whiteAccess.updateMany({
+      where: { subscriptionId, panelUserId: id },
+      data: { subscriptionUrl: updated.subscriptionUrl, revision: { increment: 1 } },
     });
-    return !!row?.panelUserId && (row.deviceLimit !== limit || row.deviceResetRevision !== resetRevision);
   }
 
   async status(subscriptionId: string, now: Date): Promise<WhiteStatus> {
@@ -118,39 +131,37 @@ export class WhiteAccess {
     };
   }
 
-  async profileSource(access: { id: string; expiresAt: Date; confirmedDeviceLimit: number; confirmedResetRevision: number }) {
-    const row = await this.database.client.whiteAccess.findUnique({ where: { subscriptionId: access.id } });
+  async profileSource(access: { id: string; expiresAt: Date }, tx: Prisma.TransactionClient) {
+    const row = await tx.whiteAccess.findUnique({ where: { subscriptionId: access.id } });
     if (!row?.issuedAt) return null;
     if (!this.panel || !this.squadUuid || !row.subscriptionUrl || !row.panelUserId || row.expiresAt?.getTime() !== access.expiresAt.getTime() ||
-        row.deviceLimit !== access.confirmedDeviceLimit || row.deviceResetRevision !== access.confirmedResetRevision) {
+        row.deviceLimit !== 0) {
       throw new Error('Белый аккаунт не синхронизирован с основным.');
     }
     const identity = { username: username(access.id), telegramId: row.telegramId };
     const quota = await this.panel.whiteTraffic(identity, row.panelUserId, {
       ...identity, panelUserId: row.panelUserId, squadUuid: this.squadUuid, expiresAt: access.expiresAt,
-      limitBytes: row.targetBytes, deviceLimit: access.confirmedDeviceLimit,
+      limitBytes: row.targetBytes,
     });
     return { url: row.subscriptionUrl, remainingBytes: Math.max(0, quota.limitBytes - quota.usedBytes) };
   }
 
-  async observeProfileDelivery(subscriptionId: string, problem?: string) {
+  async observeProfileDelivery(tx: Prisma.TransactionClient, subscriptionId: string, problem?: string) {
     const threshold = 3;
     if (!problem) {
-      await this.database.client.whiteAccess.updateMany({
+      await tx.whiteAccess.updateMany({
         where: { subscriptionId, deliveryFailures: { gt: 0 } }, data: { deliveryFailures: 0 },
       });
       return;
     }
-    await this.database.client.$transaction(async (tx) => {
-      const [row] = await tx.whiteAccess.updateManyAndReturn({
-        where: { subscriptionId, deliveryFailures: { lt: threshold } },
-        data: { deliveryFailures: { increment: 1 } }, select: { deliveryFailures: true, telegramId: true },
-      });
-      if (row?.deliveryFailures === threshold) {
-        await queueAdminNotification(tx,
-          `Graphite: единая подписка трижды вернула 503 из-за белого доступа.\nTelegram ID: ${row.telegramId}\n${problem}`);
-      }
+    const [row] = await tx.whiteAccess.updateManyAndReturn({
+      where: { subscriptionId, deliveryFailures: { lt: threshold } },
+      data: { deliveryFailures: { increment: 1 } }, select: { deliveryFailures: true, telegramId: true },
     });
+    if (row?.deliveryFailures === threshold) {
+      await queueAdminNotification(tx,
+        `Graphite: единая подписка трижды вернула 503 из-за белого доступа.\nTelegram ID: ${row.telegramId}\n${problem}`);
+    }
   }
 
   async quota(subscriptionId: string, now: Date): Promise<WhiteQuota | null> {
@@ -186,7 +197,7 @@ export class WhiteAccess {
     const { panel, squadUuid } = this;
     if (!panel || !squadUuid) return false;
     const candidate = await this.database.client.whiteAccess.findFirst({
-      where: { nextAttemptAt: { lte: now } },
+      where: { nextAttemptAt: { lte: now }, subscription: { accessOperations: { none: pendingRotation } } },
       orderBy: [{ nextAttemptAt: 'asc' }, { subscriptionId: 'asc' }],
       select: { subscriptionId: true },
     });
@@ -196,24 +207,22 @@ export class WhiteAccess {
     return this.database.client.$transaction(async (tx) => {
       await lockUser(tx, userId);
       const task = await tx.whiteAccess.findUniqueOrThrow({ where: candidate });
-      if (!task.nextAttemptAt || task.nextAttemptAt > now) return false;
+      if (!task.nextAttemptAt || task.nextAttemptAt > now || await subscriptions.rotationPending(candidate.subscriptionId, tx)) return false;
       const active = await subscriptions.confirmedAccess(userId, now, tx);
-      if (!active) {
-        await tx.whiteAccess.update({ where: candidate, data: { nextAttemptAt: null } });
-        return true;
-      }
-
+      const identity = { username: username(task.subscriptionId), telegramId: task.telegramId };
       let account;
       try {
-        account = await panel.provisionWhite({
-          username: username(task.subscriptionId), telegramId: task.telegramId, panelUserId: task.panelUserId,
-          squadUuid, expiresAt: active.expiresAt, limitBytes: task.targetBytes,
-          ...(active.confirmedDeviceLimit !== 3 ? { deviceLimit: active.confirmedDeviceLimit } : {}),
-        });
-        if (task.panelUserId !== null && task.deviceResetRevision < active.confirmedResetRevision) {
-          if (!panel.resetDevices) throw new Error('Remnawave device reset is unavailable.');
-          await panel.resetDevices(account.id);
+        if (!active) {
+          if (task.panelUserId !== null && task.deviceLimit !== 0) {
+            if (!panel.disableWhiteDeviceLimit) throw new Error('White device limit update unavailable.');
+            await panel.disableWhiteDeviceLimit(identity, task.panelUserId);
+          }
+          await tx.whiteAccess.update({ where: candidate, data: { nextAttemptAt: null, deviceLimit: 0 } });
+          return true;
         }
+        account = await panel.provisionWhite({
+          ...identity, panelUserId: task.panelUserId, squadUuid, expiresAt: active.expiresAt, limitBytes: task.targetBytes,
+        });
       } catch (error) {
         const delay = Math.min(5_000 * 2 ** Math.min(task.attempts, 6), 300_000);
         await tx.whiteAccess.update({
@@ -230,7 +239,7 @@ export class WhiteAccess {
         where: candidate,
         data: {
           panelUserId: BigInt(account.id), subscriptionUrl: account.subscriptionUrl, expiresAt: active.expiresAt,
-          deviceLimit: active.confirmedDeviceLimit, deviceResetRevision: active.confirmedResetRevision,
+          deviceLimit: 0,
           issuedAt: now, revision: { increment: 1 }, nextAttemptAt: null, attempts: 0,
         },
       });

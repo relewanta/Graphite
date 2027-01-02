@@ -56,7 +56,6 @@ export function Users({ request }: { request: Request }) {
         <dt>Ожидаемый срок</dt><dd>{card.access?.state === 'PENDING'
           ? formattedDate(card.access.paidUntil ?? card.access.manualUntil) : '—'}</dd>
         <dt>Лимит устройств</dt><dd>{card.access?.issued ? card.access.confirmedDeviceLimit : '—'}</dd>
-        <dt>Лимит устройств белого доступа</dt><dd>{card.white?.deviceLimit ?? '—'}</dd>
         <dt>Белый трафик</dt><dd>{card.white ? <>
           {card.white.quota ? `Осталось ${gigabytes(card.white.quota.remainingBytes)} из ${gigabytes(card.white.quota.limitBytes)}` : 'Остаток недоступен'}
           {' · '}начислено {gigabytes(card.white.targetBytes)}{card.white.pending && ' · обновляется'}

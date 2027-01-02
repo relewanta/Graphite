@@ -7,7 +7,8 @@ export class MiniappError extends Error {
     super(status === 401
       ? 'Откройте Graphite заново из Telegram.'
       : status === 409 ? conflict ?? 'Не удалось выполнить действие. Обновите данные и попробуйте ещё раз.'
-        : status === 429 ? 'За последний час уже создано пять счетов. Попробуйте позже.'
+        : status === 404 && conflict ? conflict
+        : status === 429 ? conflict ?? 'За последний час уже создано пять счетов. Попробуйте позже.'
         : check ? checkFailed : 'Не удалось обновить данные. Попробуйте ещё раз.');
   }
 }
@@ -24,10 +25,16 @@ async function request(initData: string, path: string, method: 'GET' | 'POST', c
     throw new MiniappError(503, check);
   }
   if (!response.ok) {
-    const error: unknown = response.status === 409 ? await response.json().catch(() => null) : null;
+    const deviceOperation = path.includes('/detach/') || path.startsWith('/subscription/rotate/');
+    const includeMessage = response.status === 409 || (deviceOperation && [404, 429].includes(response.status));
+    const error: unknown = includeMessage ? await response.json().catch(() => null) : null;
     const message = error && typeof error === 'object' && 'message' in error && typeof error.message === 'string'
       ? error.message : undefined;
-    throw new MiniappError(response.status, check, message);
+    const retryAt = error && typeof error === 'object' && 'retryAt' in error && typeof error.retryAt === 'string'
+      ? Date.parse(error.retryAt) : NaN;
+    const hint = message && Number.isFinite(retryAt)
+      ? `${message} Повторите после ${new Date(retryAt).toLocaleString('ru')}.` : message;
+    throw new MiniappError(response.status, check, hint);
   }
   try {
     return await response.json();
@@ -48,7 +55,10 @@ function isSafeHttpsUrl(value: string): boolean {
 function access(body: unknown): AccessStatus {
   if (body && typeof body === 'object' && 'status' in body) {
     const { status } = body;
-    if (status === 'available' || status === 'pending' || status === 'failed' || status === 'updating') {
+    if (status === 'available' && 'deviceLimit' in body && positiveInteger(body.deviceLimit)) {
+      return { status, deviceLimit: body.deviceLimit };
+    }
+    if (status === 'pending' || status === 'failed' || status === 'updating' || status === 'rotating') {
       return { status };
     }
     const paid = 'paid' in body && body.paid === true;
@@ -188,3 +198,49 @@ export async function changeOrder(initData: string, action: OrderAction) {
 }
 
 export type OrderAction = { type: 'buy-devices'; quantity: number } | { type: 'reduce-devices'; limit: number | null } | { type: 'renewal' } | { type: 'white-package' } | { type: 'check' | 'cancel' | 'replace'; id: string };
+
+
+interface AttachedDevice {
+  id: string;
+  platform: string | null;
+  osVersion: string | null;
+  model: string | null;
+  client: string | null;
+}
+
+function attachedDevice(value: unknown): value is AttachedDevice {
+  if (!value || typeof value !== 'object' || !('id' in value) ||
+      typeof value.id !== 'string' || !/^[\w-]{43}$/.test(value.id)) return false;
+  return ['platform', 'osVersion', 'model', 'client'].every((key) => {
+    const field = Object.getOwnPropertyDescriptor(value, key)?.value as unknown;
+    return field === null || typeof field === 'string';
+  });
+}
+
+export async function fetchAttachedDevices(initData: string) {
+  const value = await request(initData, '/devices', 'GET');
+  if (!value || typeof value !== 'object' || !('limit' in value) || !positiveInteger(value.limit) ||
+      !('devices' in value) || !Array.isArray(value.devices) || !value.devices.every(attachedDevice)) {
+    throw new MiniappError(502);
+  }
+  return { limit: value.limit, devices: value.devices as AttachedDevice[] };
+}
+
+function accessOperation(value: unknown) {
+  if (!value || typeof value !== 'object' || !('id' in value) || typeof value.id !== 'string' ||
+      !('kind' in value) || (value.kind !== 'detach' && value.kind !== 'rotate') ||
+      !('status' in value) || (value.status !== 'pending' && value.status !== 'completed')) {
+    throw new MiniappError(502);
+  }
+  return { id: value.id, kind: value.kind, status: value.status };
+}
+
+export async function fetchAccessOperation(initData: string, id?: string) {
+  const value = await request(initData, id ? `/access-operations/${encodeURIComponent(id)}` : '/access-operations', 'GET');
+  return value === null ? null : accessOperation(value);
+}
+
+export async function changeAccess(initData: string, id: string, deviceId: string | null) {
+  const path = deviceId ? `/devices/${encodeURIComponent(deviceId)}/detach/${id}` : `/subscription/rotate/${id}`;
+  return accessOperation(await request(initData, path, 'POST', false, deviceId ? undefined : { confirmed: true }));
+}

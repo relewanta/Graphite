@@ -12,7 +12,7 @@ export interface UserCard {
     paidUntil: string | null; manualUntil: string | null; confirmedDeviceLimit: number;
   } | null;
   white: {
-    targetBytes: string; deviceLimit: number | null; pending: boolean;
+    targetBytes: string; pending: boolean;
     quota: { remainingBytes: number; limitBytes: number } | null;
   } | null;
   payments: Order[];

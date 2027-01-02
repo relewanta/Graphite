@@ -11,6 +11,7 @@ import { WhiteAccess } from '../panel/white-access.js';
 import { PanelTasks } from '../panel/panel-tasks.js';
 import type { PanelAccount } from '../panel/remnawave.js';
 import { TRIAL_DEVICE_LIMIT } from '../panel/remnawave.js';
+import { pendingRotation } from './access-operations.js';
 
 export function paidExpiry(now: Date, previous: Date | null, days: number): Date {
   return new Date(Math.max(now.getTime(), previous?.getTime() ?? 0) + days * 86_400_000);
@@ -51,8 +52,12 @@ export class TrialsService {
 
   async access(userId: string | undefined, origin: string, now = new Date()): Promise<AccessStatus> {
     const subscription = userId
-      ? await this.database.client.subscription.findUnique({ where: { userId } })
+      ? await this.database.client.subscription.findUnique({
+        where: { userId },
+        include: { accessOperations: { where: pendingRotation, select: { id: true } } },
+      })
       : null;
+    if (subscription?.accessOperations.length) return { status: 'rotating' };
     const status = this.describe(subscription, origin, now);
     if ((subscription?.paidUntil || subscription?.manualUntil) && subscription.state === 'PENDING' && status.status !== 'issued') {
       return { status: 'updating' };
@@ -60,13 +65,19 @@ export class TrialsService {
     return { ...status, ...(subscription?.paidUntil && subscription.confirmedDeviceLimit >= PLAN_DEVICES ? { paid: true } : {}) };
   }
 
-  async subscriptionSource(token: string, now: Date) {
-    const row = await this.database.client.subscription.findUnique({
+  async subscriptionSource(token: string, now: Date, tx: Prisma.TransactionClient = this.database.client) {
+    const row = await tx.subscription.findUnique({
       where: { publicToken: token },
-      select: { id: true, expiresAt: true, subscriptionUrl: true, confirmedDeviceLimit: true, confirmedResetRevision: true },
+      select: { id: true, userId: true, expiresAt: true, subscriptionUrl: true },
     });
     if (!row?.subscriptionUrl || !row.expiresAt || row.expiresAt <= now) return null;
     return { ...row, subscriptionUrl: row.subscriptionUrl, expiresAt: row.expiresAt };
+  }
+
+  async rotationPending(subscriptionId: string, tx: Prisma.TransactionClient) {
+    return !!await tx.accessOperation.findFirst({
+      where: { subscriptionId, ...pendingRotation }, select: { id: true },
+    });
   }
 
   confirmedAccess(userId: string, now: Date, tx: Prisma.TransactionClient = this.database.client) {
@@ -248,7 +259,7 @@ export class TrialsService {
     devices = { limit: trial ? TRIAL_DEVICE_LIMIT : PLAN_DEVICES, resetRevision: 0 },
   ): Promise<void> {
     await tx.subscription.updateMany({
-      where: { id: subscriptionId, publicToken: null }, data: { publicToken: randomBytes(32).toString('base64url') },
+      where: { id: subscriptionId, publicToken: null, accessOperations: { none: pendingRotation } }, data: { publicToken: randomBytes(32).toString('base64url') },
     });
     await tx.subscription.update({
       where: { id: subscriptionId },
@@ -271,7 +282,7 @@ export class TrialsService {
 
   private describe(trial: Subscription | null, origin: string, now: Date): TrialStatus {
     if (!trial) {
-      return { status: 'available' };
+      return { status: 'available', deviceLimit: TRIAL_DEVICE_LIMIT };
     }
     if (trial.state === 'FAILED') {
       return { status: 'failed' };

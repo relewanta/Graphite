@@ -810,7 +810,7 @@ it('recalculates the days on a late renewal when an addon has changed the limit'
   });
 });
 
-it('keeps the paid limit until the renewal starts and retries only the unfinished account reset', async () => {
+it('keeps the paid limit until the renewal starts and only resets the main account', async () => {
   const telegramId = 146;
   const expiry = new Date(Date.now() + utcDay);
   const id = await issuePaidDevices(telegramId, 5, expiry);
@@ -842,18 +842,14 @@ it('keeps the paid limit until the renewal starts and retries only the unfinishe
   expect(mainPanel.provisionPaid).toHaveBeenCalledWith(expect.objectContaining({ subscriptionId: id }), BigInt(telegramId), 3);
   expect(mainPanel.resetDevices).toHaveBeenCalledExactlyOnceWith(telegramId);
 
-  const resetWhite = vi.fn().mockRejectedValueOnce(new Error('Unavailable')).mockResolvedValue(undefined);
   const white = new WhiteAccess(database, {
     provisionWhite: vi.fn().mockResolvedValue({ id: 9146, subscriptionUrl: 'https://vpn.example.test/white' }),
-    whiteTraffic: vi.fn(), resetDevices: resetWhite,
+    whiteTraffic: vi.fn(),
   }, whiteSquad);
-  for (const now of [expiry, new Date(expiry.getTime() + 6_000)]) {
-    await database.client.whiteAccess.update({ where: { subscriptionId: id }, data: { nextAttemptAt: new Date(0) } });
-    expect(await white.processNext(trials, undefined, now)).toBe(true);
-  }
-  expect(resetWhite.mock.calls).toEqual([[9146], [9146]]);
+  await database.client.whiteAccess.update({ where: { subscriptionId: id }, data: { nextAttemptAt: new Date(0) } });
+  expect(await white.processNext(trials, undefined, expiry)).toBe(true);
   expect(await database.client.whiteAccess.findUniqueOrThrow({ where: { subscriptionId: id } }))
-    .toMatchObject({ deviceLimit: 3, deviceResetRevision: 1, nextAttemptAt: null });
+    .toMatchObject({ deviceLimit: 0, nextAttemptAt: null });
   expect(mainPanel.resetDevices).toHaveBeenCalledTimes(1);
 });
 
@@ -979,13 +975,14 @@ it('serves a single profile URL, keeps known zero white quota distinct from fail
 
   const whiteUrl = 'https://vpn.example.test/white';
   await database.client.whiteAccess.update({ where: { subscriptionId }, data: {
-    issuedAt: new Date(), expiresAt: expiry, deviceLimit: 3, subscriptionUrl: whiteUrl, panelUserId: 99_171n, nextAttemptAt: null,
+    issuedAt: new Date(), expiresAt: expiry, deviceLimit: 0, subscriptionUrl: whiteUrl, panelUserId: 99_171n, nextAttemptAt: null,
   } });
   publicPanel.fetchProfile.mockImplementation(async (url) => response(url === whiteUrl ? [whiteProfile] : [mainProfile]));
   whitePanel.whiteTraffic.mockResolvedValue({ limitBytes: trialBytes, usedBytes: trialBytes });
   expect(await (await download()).json()).toEqual([mainProfile]);
   whitePanel.whiteTraffic.mockResolvedValue({ limitBytes: trialBytes, usedBytes: 0 });
   expect(await (await download()).json()).toEqual([mainProfile, whiteProfile]);
+  expect(publicPanel.fetchProfile).toHaveBeenLastCalledWith(whiteUrl, expect.not.objectContaining({ 'x-hwid': 'fixture-hwid' }));
 
   publicPanel.fetchProfile.mockImplementation(async (url) => url === whiteUrl
     ? { kind: 'denied', status: 200, headers: new Headers({ 'x-hwid-max-devices-reached': 'true' }) } : response([mainProfile]));

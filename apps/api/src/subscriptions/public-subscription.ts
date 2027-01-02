@@ -2,6 +2,10 @@ import { Controller, Get, Inject, Injectable, Logger, Param, Req, Res } from '@n
 import type { ClientHeaders, PanelProfile, PanelSubscriptionClient } from '../panel/subscription-client.js';
 import { renderSubscription } from '../panel/subscription-client.js';
 import { WhiteAccess } from '../panel/white-access.js';
+import { DatabaseService } from '../database.service.js';
+import type { Prisma } from '../generated/prisma/client.js';
+import { lockUser } from '../users/users.service.js';
+import { lockProfileDelivery } from './access-operations.js';
 import { TrialsService } from './trials.service.js';
 import { MINIAPP_CONFIG } from '../miniapp/miniapp-config.js';
 import type { MiniappConfig } from '../miniapp/miniapp-config.js';
@@ -14,7 +18,7 @@ type ClientResponse = {
   status(code: number): ClientResponse;
   send(body?: string): void;
 };
-type Result = { status: number; headers?: Headers; body?: string };
+type Result = { status: number; headers?: Headers; body?: string; white?: { problem?: string } };
 
 @Injectable()
 export class PublicSubscription {
@@ -25,6 +29,7 @@ export class PublicSubscription {
 
   constructor(
     private readonly trials: TrialsService,
+    private readonly database: DatabaseService,
     private readonly white: WhiteAccess,
     @Inject(SUBSCRIPTION_PANEL) private readonly panel: Pick<PanelSubscriptionClient, 'fetchProfile'> | null,
     @Inject(MINIAPP_CONFIG) private readonly config: MiniappConfig,
@@ -39,9 +44,9 @@ export class PublicSubscription {
     return true;
   }
 
-  async get(token: string, request: ClientRequest, now = new Date()): Promise<Result> {
-    if (!this.panel || request.headers.host !== this.host) return { status: 404 };
-    if (request.method !== 'GET') return { status: 405, headers: new Headers({ Allow: 'GET' }) };
+  async get(token: string, request: ClientRequest, send: (result: Result) => void, now = new Date()): Promise<void> {
+    if (!this.panel || request.headers.host !== this.host) return send({ status: 404 });
+    if (request.method !== 'GET') return send({ status: 405, headers: new Headers({ Allow: 'GET' }) });
     const minute = Math.floor(now.getTime() / 60_000);
     if (this.minute !== minute) {
       this.minute = minute;
@@ -51,12 +56,36 @@ export class PublicSubscription {
     const proxyAddress = request.headers['x-graphite-client-ip'];
     const client = typeof proxyAddress === 'string' ? proxyAddress : request.socket.remoteAddress ?? '';
     const limited = { status: 429, headers: new Headers({ 'Retry-After': String(60 - Math.floor(now.getTime() / 1_000) % 60) }) };
-    if (!this.take(this.clients, client, 60)) return limited;
-    if (!/^[\w-]{43}$/.test(token)) return { status: 404 };
-    if (!this.take(this.tokens, token, 20)) return limited;
+    if (!this.take(this.clients, client, 60)) return send(limited);
+    if (!/^[\w-]{43}$/.test(token)) return send({ status: 404 });
+    if (!this.take(this.tokens, token, 20)) return send(limited);
     const access = await this.trials.subscriptionSource(token, now);
-    if (!access) return { status: 404 };
+    if (!access) return send({ status: 404 });
 
+    const result = await this.database.client.$transaction(async (tx): Promise<Result> => {
+      // Drain in-flight requests before a worker changes keys or bindings.
+      await lockProfileDelivery(tx, access.id, true);
+      const current = await this.trials.subscriptionSource(token, new Date(), tx);
+      if (!current) return { status: 404 };
+      const profile = await this.profile(token, current, request, now, tx);
+      if (profile.white && await this.trials.subscriptionSource(token, new Date(), tx)) {
+        await this.white.observeProfileDelivery(tx, access.id, profile.white.problem);
+      }
+      return profile;
+    }, { timeout: 55_000 });
+    if (result.status === 404) return send(result);
+
+    // Revoke can commit during the fetch. Serialize the final check and send with revoke.
+    await this.database.client.$transaction(async (tx) => {
+      await lockUser(tx, access.userId);
+      if (!await this.trials.subscriptionSource(token, new Date(), tx)) return send({ status: 404 });
+      send(result);
+    }, { timeout: 55_000 });
+  }
+
+  private async profile(token: string, access: NonNullable<Awaited<ReturnType<TrialsService['subscriptionSource']>>>,
+    request: ClientRequest, now: Date, tx: Prisma.TransactionClient): Promise<Result> {
+    if (!this.panel) return { status: 404 };
     const main = await this.panel.fetchProfile(access.subscriptionUrl, request.headers);
     if (main.kind === 'denied') {
       if (main.remarkBody) return { status: main.status, headers: main.headers, body: main.remarkBody };
@@ -72,18 +101,21 @@ export class PublicSubscription {
     let white: PanelProfile | undefined;
     if (this.config.whiteEnabled) {
       try {
-        const source = await this.white.profileSource(access);
-        if (source && source.remainingBytes > 0) white = await this.panel.fetchProfile(source.url, request.headers);
+        const source = await this.white.profileSource(access, tx);
+        if (source && source.remainingBytes > 0) {
+          const whiteHeaders = { ...request.headers };
+          delete whiteHeaders['x-hwid'];
+          white = await this.panel.fetchProfile(source.url, whiteHeaders);
+        }
       } catch {
-        return this.whiteProblem(access.id, 'Не удалось подтвердить белый аккаунт или его квоту.');
+        return this.whiteProblem('Не удалось подтвердить белый аккаунт или его квоту.');
       }
       if (white && (white.kind !== 'profiles' || white.format !== main.format)) {
         const problem = white.headers.get('x-hwid-max-devices-reached') === 'true'
           ? 'Remnawave сообщила о заполненном лимите белого аккаунта.'
           : 'Белая конфигурация отклонена, недоступна или её формат отличается.';
-        return this.whiteProblem(access.id, problem, white.headers);
+        return this.whiteProblem(problem, white.headers);
       }
-      await this.white.observeProfileDelivery(access.id);
     }
     if (access.expiresAt <= new Date()) return { status: 404 };
     const headers = main.headers;
@@ -101,17 +133,14 @@ export class PublicSubscription {
     const subscription = renderSubscription(main, white?.kind === 'profiles' ? white : undefined);
     headers.set('content-type', subscription.contentType);
     headers.set('profile-web-page-url', `${this.config.subscriptionOrigin}/api/vpn/sub/${token}`);
-    return { status: 200, headers, body: subscription.body };
+    return { status: 200, headers, body: subscription.body, ...(this.config.whiteEnabled ? { white: {} } : {}) };
   }
 
-  private async whiteProblem(subscriptionId: string, problem: string, upstream?: Headers): Promise<Result> {
-    await this.white.observeProfileDelivery(subscriptionId, problem);
+  private whiteProblem(problem: string, upstream?: Headers): Result {
     const headers = new Headers();
-    for (const field of ['x-hwid-active', 'x-hwid-not-supported', 'x-hwid-max-devices-reached', 'x-hwid-limit', 'retry-after']) {
-      const value = upstream?.get(field);
-      if (value) headers.set(field, value);
-    }
-    return { status: 503, headers };
+    const retry = upstream?.get('retry-after');
+    if (retry) headers.set('retry-after', retry);
+    return { status: 503, headers, white: { problem } };
   }
 }
 
@@ -125,11 +154,14 @@ export class PublicSubscriptionController {
   async get(@Param('token') token: string, @Req() request: ClientRequest, @Res() response: ClientResponse) {
     response.setHeader('Cache-Control', 'no-store');
     response.setHeader('Referrer-Policy', 'no-referrer');
-    const result = await this.subscription.get(token, request).catch((): Result => {
+    let sent = false;
+    await this.subscription.get(token, request, (result) => {
+      result.headers?.forEach((value, field) => response.setHeader(field, value));
+      response.status(result.status).send(result.body);
+      sent = true;
+    }).catch(() => {
       this.logger.error('Unable to deliver the public subscription.');
-      return { status: 503 };
+      if (!sent) response.status(503).send();
     });
-    result.headers?.forEach((value, field) => response.setHeader(field, value));
-    response.status(result.status).send(result.body);
   }
 }

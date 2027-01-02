@@ -28,7 +28,7 @@ export function useTrial(initData: string) {
       const access = state.data?.access;
       if (expired || unauthorized(state.error)) return false;
       if (state.data?.billing?.order || state.data?.billing?.devices?.updating || state.data?.white?.status === 'updating' ||
-          access?.status === 'pending' || access?.status === 'updating') return 2_000;
+          access?.status === 'pending' || access?.status === 'updating' || access?.status === 'rotating') return 2_000;
       if (state.data?.billing) return 10_000;
       if (access?.status === 'issued' && Date.parse(access.expiresAt) > Date.now()) {
         return Math.max(1_000, Math.min(60_000, Date.parse(access.expiresAt) - Date.now()));

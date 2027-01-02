@@ -1,3 +1,4 @@
+import { AccessOperations } from '../subscriptions/access-operations.js';
 import { stat } from 'node:fs/promises';
 import { Api, GrammyError, InputFile } from 'grammy';
 import { AdminTelegramWorker } from '../admin/telegram-worker.js';
@@ -45,6 +46,7 @@ async function monitor(heartbeat: string, adminHeartbeat: string) {
   const overdue = new Date(now - 10 * minute);
   const checks: Record<string, Promise<boolean>> = {
     'основного доступа': tasks.stalled(overdue),
+    'отвязки и перевыпуска': new AccessOperations(database, new WhiteAccess(database), null, '').stalled(overdue),
     напоминаний: new SubscriptionReminders(database, new TrialsService(database, tasks), telegram, '').stalled(overdue),
   };
   if (process.env.STAGE7_WHITE_ENABLED === 'true') checks['белого доступа'] = new WhiteAccess(database).stalled(overdue);

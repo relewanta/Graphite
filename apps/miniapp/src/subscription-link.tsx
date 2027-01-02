@@ -19,7 +19,7 @@ export function SubscriptionLink({ url }: { url: string }) {
       <Label htmlFor={id}>Ссылка подписки</Label>
       <Input id={id} type="url" readOnly value={url} className="h-action" />
       <Button type="button" onClick={() => void copy()} className="h-action">
-        Скопировать ссылку подписки
+        Копировать
       </Button>
       <p className={message ? 'm-0 text-muted-foreground' : 'sr-only'} role="status">{message}</p>
     </div>

@@ -6,7 +6,7 @@ const expiresAt = '2030-01-01T00:00:00Z';
 const responses = {
   'main subscription': (url: string) => ({ status: 'issued', expiresAt, subscriptionUrl: url }),
   'payment link': (url: string) => ({
-    access: { status: 'available' },
+    access: { status: 'available', deviceLimit: 1 },
     billing: {
       priceKopecks: 100,
       order: {
@@ -25,10 +25,12 @@ const responses = {
 
 it('reads white quota metadata without storing an upstream URL', async () => {
   vi.stubGlobal('fetch', async () => Response.json({
-    access: { status: 'available' }, billing: null,
+    access: { status: 'available', deviceLimit: 1 }, billing: null,
     white: { status: 'issued', revision: 1, subscriptionUrl, package: null, canBuy: true },
   }));
-  expect((await fetchStatus('test')).white).toEqual({ status: 'issued', revision: 1, package: null, canBuy: true });
+  const status = await fetchStatus('test');
+  expect(status.access).toEqual({ status: 'available', deviceLimit: 1 });
+  expect(status.white).toEqual({ status: 'issued', revision: 1, package: null, canBuy: true });
 });
 
 afterEach(() => {

@@ -26,7 +26,7 @@ export function MainAccess({ access, busy, onActivate }: {
                 <p className="m-0 font-medium">
                   Пробный доступ на <span className="my-1 block text-metric font-bold tracking-tight">3 дня<span className="sr-only">.</span></span>
                 </p>
-                <p className="m-0 mt-2">До 3 устройств, основной трафик без ограничений.</p>
+                <p className="m-0 mt-2">{access.deviceLimit} {access.deviceLimit === 1 ? 'устройство' : 'устройств'}, основной трафик без ограничений.</p>
               </div>
               <Button type="button" disabled={busy} onClick={onActivate} className="h-action">
                 Получить пробный доступ

@@ -3,11 +3,12 @@ export interface HealthResponse {
 }
 
 export type TrialStatus =
-  | { status: 'available' | 'pending' | 'failed' }
+  | { status: 'available'; deviceLimit: number }
+  | { status: 'pending' | 'failed' }
   | { status: 'issued'; expiresAt: string; subscriptionUrl: string }
   | { status: 'expired'; expiresAt: string };
 
-export type AccessStatus = (TrialStatus & { paid?: boolean }) | { status: 'updating' };
+export type AccessStatus = (TrialStatus & { paid?: boolean }) | { status: 'updating' | 'rotating' };
 
 export interface BillingOrder {
   id: string;

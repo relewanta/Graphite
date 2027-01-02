@@ -1,4 +1,4 @@
-import { BadRequestException, Body, Controller, Get, HttpCode, Param, ParseUUIDPipe, Post, Req, Res, UseGuards } from '@nestjs/common';
+import { BadRequestException, Body, Controller, Get, Header, HttpCode, Param, ParseUUIDPipe, Post, Req, Res, UseGuards } from '@nestjs/common';
 import { MiniappService } from './miniapp.service.js';
 import { TelegramGuard } from './telegram.guard.js';
 import type { MiniappRequest } from './telegram.guard.js';
@@ -24,6 +24,38 @@ export class MiniappController {
   @HttpCode(200)
   buyWhitePackage(@Req() request: MiniappRequest) {
     return this.miniapp.buyWhitePackage(request.telegramId);
+  }
+
+  @Get('devices')
+  @Header('Cache-Control', 'no-store')
+  devices(@Req() request: MiniappRequest) {
+    return this.miniapp.devices(request.telegramId);
+  }
+
+  @Get('access-operations')
+  @Header('Cache-Control', 'no-store')
+  accessOperation(@Req() request: MiniappRequest) {
+    return this.miniapp.accessOperation(request.telegramId);
+  }
+
+  @Get('access-operations/:id')
+  @Header('Cache-Control', 'no-store')
+  accessOperationById(@Req() request: MiniappRequest, @Param('id', ParseUUIDPipe) id: string) {
+    return this.miniapp.accessOperation(request.telegramId, id.toLowerCase());
+  }
+
+  @Post('devices/:deviceId/detach/:id')
+  @HttpCode(202)
+  detach(@Req() request: MiniappRequest, @Param('deviceId') deviceId: string, @Param('id', ParseUUIDPipe) id: string) {
+    if (!/^[\w-]{43}$/.test(deviceId)) throw new BadRequestException();
+    return this.miniapp.changeAccess(request.telegramId, id.toLowerCase(), deviceId);
+  }
+
+  @Post('subscription/rotate/:id')
+  @HttpCode(202)
+  rotate(@Req() request: MiniappRequest, @Param('id', ParseUUIDPipe) id: string, @Body() body: unknown) {
+    if (!body || typeof body !== 'object' || !('confirmed' in body) || body.confirmed !== true) throw new BadRequestException();
+    return this.miniapp.changeAccess(request.telegramId, id.toLowerCase(), null);
   }
 
   @Post('devices/purchase')

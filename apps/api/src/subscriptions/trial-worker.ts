@@ -34,6 +34,7 @@ export class TrialWorker {
     // Hold the same lock as payment application until the panel write finishes.
     return this.database.client.$transaction(async (tx) => {
       await lockUser(tx, target.userId);
+      if (await this.trials.rotationPending(candidate.subscriptionId, tx)) return false;
       const task = await this.tasks.claim(tx, candidate.id, now);
       if (!task) return false;
 

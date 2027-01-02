@@ -1,6 +1,7 @@
 import { Inject, Injectable, NotFoundException } from '@nestjs/common';
 import { BILLING, BillingService } from '../billing/billing.service.js';
 import { WhiteAccess } from '../panel/white-access.js';
+import { AccessOperations } from '../subscriptions/access-operations.js';
 import { TrialsService } from '../subscriptions/trials.service.js';
 import { UsersService } from '../users/users.service.js';
 import { MINIAPP_CONFIG } from './miniapp-config.js';
@@ -12,6 +13,7 @@ export class MiniappService {
     private readonly users: UsersService,
     private readonly trials: TrialsService,
     private readonly white: WhiteAccess,
+    private readonly accessOperations: AccessOperations,
     @Inject(BILLING) private readonly billing: BillingService | null,
     @Inject(MINIAPP_CONFIG) private readonly config: MiniappConfig,
   ) {}
@@ -45,6 +47,27 @@ export class MiniappService {
     if (!this.config.whiteEnabled || !this.billing?.config.whitePackage) throw new NotFoundException();
     const userId = await this.users.ensureTelegramUser(telegramId);
     return this.billing.start(userId, telegramId, undefined, 'TRAFFIC_PACKAGE');
+  }
+
+  async devices(telegramId: number) {
+    const userId = await this.users.findByTelegramId(telegramId);
+    if (!userId) throw new NotFoundException();
+    return this.accessOperations.list(userId);
+  }
+
+  async accessOperation(telegramId: number, operationId?: string) {
+    const userId = await this.users.findByTelegramId(telegramId);
+    if (!userId) {
+      if (operationId) throw new NotFoundException();
+      return null;
+    }
+    return this.accessOperations.status(userId, operationId);
+  }
+
+  async changeAccess(telegramId: number, requestId: string, deviceId: string | null) {
+    const userId = await this.users.findByTelegramId(telegramId);
+    if (!userId) throw new NotFoundException();
+    return this.accessOperations.start(userId, requestId, deviceId);
   }
 
   async buyDevices(telegramId: number, quantity: number) {

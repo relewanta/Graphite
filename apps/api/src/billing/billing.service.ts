@@ -84,8 +84,7 @@ export class BillingService {
         };
       }).filter(({ amountKopecks }) => amountKopecks <= 2_147_483_647)
       : [];
-    const updating = remainingMs > 0 && (terms.updating || !!(terms.subscriptionId &&
-      await this.white.devicesPending(terms.subscriptionId, terms.limit, terms.resetRevision)));
+    const updating = remainingMs > 0 && terms.updating;
     return {
       priceKopecks: this.renewalPrice(renewalDevices), order: visible?.canCancel ? visible : null,
       devices: {
@@ -297,9 +296,7 @@ export class BillingService {
     });
     if (newerAddOn) return null;
     const terms = await this.subscriptions.deviceTerms(order.userId, now, tx);
-    if (terms.updating) return 'Remnawave пока не обновила основной лимит устройств';
-    return white && (white.deviceLimit !== terms.limit || white.deviceResetRevision !== terms.resetRevision)
-      ? 'Remnawave пока не обновила лимит белого аккаунта' : null;
+    return terms.updating ? 'Remnawave пока не обновила основной лимит устройств' : null;
   }
 
   private async sync(id: string, action: OperatorAction = 'recheck', event?: BillingCallback, dueAt?: Date, actor?: string): Promise<Outcome> {

@@ -1,7 +1,7 @@
 import contract from '@remnawave/backend-contract';
 import type { ClaimedTrial } from './panel-tasks.js';
 
-const { CreateUserCommand, DeleteAllUserHwidDevicesCommand, DisableUserCommand, ERRORS, GetUserByUsernameCommand, UpdateUserCommand } = contract;
+const { CreateUserCommand, DeleteAllUserHwidDevicesCommand, DeleteUserHwidDeviceCommand, DisableUserCommand, GetUserHwidDevicesCommand, RevokeUserSubscriptionCommand, ERRORS, GetUserByUsernameCommand, UpdateUserCommand } = contract;
 const DEVICE_LIMIT = 3;
 export const TRIAL_DEVICE_LIMIT = 1;
 const TRAFFIC_LIMIT_BYTES = 0;
@@ -19,12 +19,11 @@ export interface WhiteTarget extends AccountIdentity {
   expiresAt: Date;
   limitBytes: bigint;
   panelUserId: bigint | null;
-  deviceLimit?: number;
 }
 
 export interface WhitePanel {
   provisionWhite(target: WhiteTarget): Promise<PanelAccount>;
-  resetDevices?(id: number): Promise<void>;
+  disableWhiteDeviceLimit?(identity: AccountIdentity, id: bigint): Promise<void>;
   whiteTraffic(identity: AccountIdentity, id: bigint, expected?: WhiteTarget): Promise<{ limitBytes: number; usedBytes: number }>;
 }
 
@@ -130,14 +129,7 @@ export class RemnawaveClient implements TrialPanel, WhitePanel {
     return this.checkAccount(result.endpoint, result.account, task, true, deviceLimit);
   }
 
-  private async updateUser(existingId: number, patch: {
-    status?: 'ACTIVE' | 'DISABLED';
-    expireAt: string;
-    trafficLimitBytes?: number;
-    trafficLimitStrategy: 'NO_RESET';
-    hwidDeviceLimit: number;
-    activeInternalSquads: string[];
-  }) {
+  private async updateUser(existingId: number, patch: Partial<Omit<ReturnType<RemnawaveClient['accountTerms']>, 'status'>> & { status?: 'ACTIVE' | 'DISABLED' }) {
     const endpoint: PanelEndpoint = { method: 'PATCH', path: UpdateUserCommand.url.replace(/\/$/, '') };
     const body = { id: existingId, ...patch };
     if (!Number.isSafeInteger(existingId) || !UpdateUserCommand.RequestBodySchema.safeParse(body).success) {
@@ -165,7 +157,7 @@ export class RemnawaveClient implements TrialPanel, WhitePanel {
 
   async provisionWhite(target: WhiteTarget): Promise<PanelAccount> {
     const terms = {
-      ...this.accountTerms({ expiresAt: target.expiresAt, mainSquadUuid: target.squadUuid }, target.deviceLimit),
+      ...this.accountTerms({ expiresAt: target.expiresAt, mainSquadUuid: target.squadUuid }, 0),
       trafficLimitBytes: Number(target.limitBytes),
     };
     if (!Number.isSafeInteger(terms.trafficLimitBytes) || terms.trafficLimitBytes <= 0) {
@@ -213,6 +205,59 @@ export class RemnawaveClient implements TrialPanel, WhitePanel {
     return this.checkWhite(updated.endpoint, updated.account, target);
   }
 
+  async devices(id: number) {
+    const endpoint: PanelEndpoint = { method: 'GET', path: GetUserHwidDevicesCommand.url(String(id)) };
+    const response = await this.request(endpoint);
+    if (response.status !== 200) throw this.httpError(endpoint, response.status);
+    const result = GetUserHwidDevicesCommand.ResponseSchema.safeParse(await this.json(endpoint, response));
+    if (!result.success || result.data.response.devices.some((device) => device.userId !== id)) {
+      throw new PanelError(endpoint, 'Unexpected Remnawave device list.', true);
+    }
+    return result.data.response.devices;
+  }
+
+  async detachDevice(id: number, hwid: string, attachedAt: Date) {
+    const current = (await this.devices(id)).find((device) => device.hwid === hwid);
+    if (current?.createdAt.getTime() !== attachedAt.getTime()) return;
+    const endpoint: PanelEndpoint = { method: 'POST', path: DeleteUserHwidDeviceCommand.url };
+    const response = await this.request(endpoint, { userId: id, hwid });
+    if (response.status !== 200) throw this.httpError(endpoint, response.status);
+    const result = DeleteUserHwidDeviceCommand.ResponseSchema.safeParse(await this.json(endpoint, response));
+    if (!result.success || result.data.response.devices.some((device) => device.hwid === hwid)) {
+      throw new PanelError(endpoint, 'Remnawave did not confirm device removal.', true);
+    }
+  }
+
+  async connectionAccount(identity: AccountIdentity, id: bigint | null): Promise<PanelAccount | null> {
+    const found = await this.findUser(identity.username);
+    return found ? this.accountIdentity(found.endpoint, found.account, identity, id) : null;
+  }
+
+  async rotateConnection(identity: AccountIdentity, id: bigint, previousUrl: string) {
+    const current = await this.connectionAccount(identity, id);
+    if (!current) throw new Error('Remnawave account missing.');
+    if (current.subscriptionUrl !== previousUrl) return current;
+    const endpoint: PanelEndpoint = { method: 'POST', path: RevokeUserSubscriptionCommand.url(String(id)) };
+    const response = await this.request(endpoint, { revokeOnlyPasswords: false });
+    if (response.status !== 200) throw this.httpError(endpoint, response.status);
+    const result = RevokeUserSubscriptionCommand.ResponseSchema.safeParse(await this.json(endpoint, response));
+    if (!result.success || result.data.response.subscriptionUrl === previousUrl) {
+      throw new PanelError(endpoint, 'Remnawave did not confirm subscription revocation.', true);
+    }
+    return this.accountIdentity(endpoint, result.data.response, identity, id);
+  }
+
+  async disableWhiteDeviceLimit(identity: AccountIdentity, id: bigint): Promise<void> {
+    const found = await this.findUser(identity.username);
+    if (!found) throw new Error('White account missing.');
+    this.accountIdentity(found.endpoint, found.account, identity, id);
+    if (found.account.hwidDeviceLimit === 0) return;
+    const updated = await this.updateUser(found.account.id, { hwidDeviceLimit: 0 });
+    if (updated.account.hwidDeviceLimit !== 0) {
+      throw new PanelError(updated.endpoint, 'Remnawave did not disable the white device limit.', true);
+    }
+  }
+
   async resetDevices(id: number): Promise<void> {
     const endpoint: PanelEndpoint = { method: 'POST', path: DeleteAllUserHwidDevicesCommand.url };
     const body = { userId: id };
@@ -249,7 +294,7 @@ export class RemnawaveClient implements TrialPanel, WhitePanel {
   private matchesWhite(account: RemnawaveUser, target: WhiteTarget) {
     return account.expireAt.getTime() === target.expiresAt.getTime() &&
       account.trafficLimitBytes === Number(target.limitBytes) && account.trafficLimitStrategy === 'NO_RESET' &&
-      account.hwidDeviceLimit === (target.deviceLimit ?? DEVICE_LIMIT) && account.activeInternalSquads.length === 1 &&
+      account.hwidDeviceLimit === 0 && account.activeInternalSquads.length === 1 &&
       account.activeInternalSquads[0].uuid.toLowerCase() === target.squadUuid;
   }
 

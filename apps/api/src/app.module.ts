@@ -20,6 +20,7 @@ import type { MiniappConfig } from './miniapp/miniapp-config.js';
 import type { WhitePanel } from './panel/remnawave.js';
 import { WhiteAccess } from './panel/white-access.js';
 import { PanelTasks } from './panel/panel-tasks.js';
+import { AccessOperations } from './subscriptions/access-operations.js';
 import { TrialsService } from './subscriptions/trials.service.js';
 import { PublicSubscription, PublicSubscriptionController, SUBSCRIPTION_PANEL } from './subscriptions/public-subscription.js';
 import type { PanelSubscriptionClient } from './panel/subscription-client.js';
@@ -39,6 +40,7 @@ export function createApp(
   whitePanel?: { panel: WhitePanel; squadUuid: string },
   adminConfig: AdminConfig | null = null,
   subscriptionPanel: Pick<PanelSubscriptionClient, 'fetchProfile'> | null = null,
+  accessPanel?: { panel: NonNullable<ConstructorParameters<typeof AccessOperations>[2]>; deviceKey: string },
 ) {
   return NestFactory.create(
     {
@@ -59,6 +61,11 @@ export function createApp(
         },
         { provide: MINIAPP_CONFIG, useValue: miniappConfig },
         { provide: SUBSCRIPTION_PANEL, useValue: subscriptionPanel },
+        {
+          provide: AccessOperations, inject: [DatabaseService, WhiteAccess],
+          useFactory: (database: DatabaseService, white: WhiteAccess) =>
+            new AccessOperations(database, white, accessPanel?.panel ?? null, accessPanel?.deviceKey ?? ''),
+        },
         {
           provide: WhiteAccess,
           inject: [DatabaseService],

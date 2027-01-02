@@ -12,6 +12,7 @@ import { SubscriptionReminders } from '../notifications/subscription-reminders.j
 import { WhiteAccess } from '../panel/white-access.js';
 import { PanelTasks } from '../panel/panel-tasks.js';
 import { RemnawaveClient } from '../panel/remnawave.js';
+import { AccessOperations } from './access-operations.js';
 import { TrialWorker } from './trial-worker.js';
 import { TrialsService } from './trials.service.js';
 
@@ -45,6 +46,7 @@ const subscriptions = new TrialsService(database, tasks);
 const billingService = billingConfig ? new BillingService(database, subscriptions, billingConfig) : null;
 const client = new RemnawaveClient(panel.baseUrl, panel.token);
 const white = whiteSquadUuid ? new WhiteAccess(database, client, whiteSquadUuid) : null;
+const accessOperations = new AccessOperations(database, white ?? new WhiteAccess(database), client, '');
 const reportWhiteFailure = billingService?.reportWhiteFailure.bind(billingService);
 const reminders = telegram && miniappUrl ? new SubscriptionReminders(database, subscriptions, telegram, miniappUrl) : null;
 const worker = new TrialWorker(
@@ -94,7 +96,12 @@ try {
   while (!shutdown.signal.aborted) {
     let processed = false;
     try {
-      processed = await worker.processNext();
+      processed = await accessOperations.processNext();
+    } catch {
+      console.error('Unable to process an access operation. The worker will retry.');
+    }
+    try {
+      processed = await worker.processNext() || processed;
     } catch {
       console.error('Unable to process a panel task. The worker will retry.');
     }

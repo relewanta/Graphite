@@ -27,11 +27,10 @@ try {
 
 try {
   const { createApp } = await import('./app.module.js');
-  const whitePanel = squadUuid ? {
-    panel: new (await import('./panel/remnawave.js')).RemnawaveClient(panel.baseUrl, panel.token), squadUuid,
-  } : undefined;
+  const remnawave = new (await import('./panel/remnawave.js')).RemnawaveClient(panel.baseUrl, panel.token);
+  const whitePanel = squadUuid ? { panel: remnawave, squadUuid } : undefined;
   const subscriptionPanel = new (await import('./panel/subscription-client.js')).PanelSubscriptionClient(panel.baseUrl, subscription.gate);
-  const app = await createApp(databaseUrl, miniappConfig, billingConfig, undefined, whitePanel, adminConfig, subscriptionPanel);
+  const app = await createApp(databaseUrl, miniappConfig, billingConfig, undefined, whitePanel, adminConfig, subscriptionPanel, { panel: remnawave, deviceKey: subscription.gate });
   app.enableShutdownHooks();
   await app.listen(3000, '0.0.0.0');
 } catch {

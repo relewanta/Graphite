@@ -2,6 +2,8 @@ import { useState } from 'react';
 import { useTrial } from './use-trial';
 import { MiniappError } from './trial-api';
 import { MainAccess } from './main-access';
+import { AccessOperations } from './access-operations';
+import { useAccessOperations } from './use-access-operations';
 
 const priceFormat = new Intl.NumberFormat('ru', { style: 'currency', currency: 'RUB' });
 const dateFormat = new Intl.DateTimeFormat('ru', { dateStyle: 'medium', timeStyle: 'short' });
@@ -14,6 +16,10 @@ export function TrialScreen({ initData }: { initData: string }) {
   const [quantity, setQuantity] = useState(1);
   const error = activation.error ?? trial.error;
   const state = trial.data?.access;
+  const active = state?.status === 'issued' && Date.parse(state.expiresAt) > Date.now();
+  const controls = useAccessOperations(initData, active, !!state && state.status !== 'available' && !expired);
+  const rotating = state?.status === 'rotating' ||
+    (controls.operation.data?.kind === 'rotate' && controls.operation.data.status === 'pending');
   const billing = trial.data?.billing;
   const white = trial.data?.white;
   const devices = billing?.devices;
@@ -31,8 +37,9 @@ export function TrialScreen({ initData }: { initData: string }) {
       {error && <p role="alert">{error instanceof MiniappError ? error.message : "Не удалось обновить данные. Попробуйте ещё раз."}</p>}
       {!state && <button type="button" onClick={() => void trial.refetch()}>Повторить запрос</button>}
       {state && (
-        <MainAccess access={state} busy={activation.isPending} onActivate={() => activation.mutate({ type: 'trial' })} />
+        <MainAccess access={rotating ? { status: 'rotating' } : state} busy={activation.isPending} onActivate={() => activation.mutate({ type: 'trial' })} />
       )}
+      <AccessOperations controls={controls} active={active} rotating={rotating} />
       {white && (white.canBuy || white.status !== 'unissued') && (
         <section aria-label="Белые списки">
           <h2>Белые списки</h2>
@@ -49,7 +56,7 @@ export function TrialScreen({ initData }: { initData: string }) {
       {devices && (devices.offers.length > 0 || state?.status === 'issued' || state?.status === 'updating' || devices.canReduce) && (
         <section aria-label="Устройства">
           <h2>Устройства</h2>
-          <p>Текущий лимит — {devices.limit}.</p>
+          {!active && !rotating && <p>Текущий лимит — {devices.limit}.</p>}
           {devices.updating && <p role="status">Обновляем лимит устройств…</p>}
           {devices.scheduled && (
             <p>Лимит снизится до {devices.scheduled.limit} с {dateFormat.format(new Date(devices.scheduled.startsAt))}.
@@ -71,7 +78,7 @@ export function TrialScreen({ initData }: { initData: string }) {
           )}
           {devices.canReduce && (
             <>
-              <p>При снижении привязки основной и белой подписок сбросятся. Обновите подписку на нужных устройствах.</p>
+              <p>При снижении привязки основной подписки сбросятся. Обновите подписку на нужных устройствах.</p>
               {devices.requestedLimit !== null && <p>Запрошен лимит {devices.requestedLimit} со следующего продления.</p>}
               <form key={devices.nextLimit} onSubmit={(event) => {
                 event.preventDefault();

@@ -1,6 +1,7 @@
 import { Injectable } from '@nestjs/common';
 import { DatabaseService } from '../database.service.js';
 import type { PanelTask, Prisma } from '../generated/prisma/client.js';
+import { pendingRotation } from '../subscriptions/access-operations.js';
 
 const TRIAL_DURATION_MS = 72 * 3_600_000;
 
@@ -52,9 +53,13 @@ export class PanelTasks {
     });
   }
 
+  accountIdentity(tx: Prisma.TransactionClient, subscriptionId: string) {
+    return tx.panelTask.findUniqueOrThrow({ where: { subscriptionId }, select: { username: true, telegramId: true } });
+  }
+
   async next(now: Date) {
     return this.database.client.panelTask.findFirst({
-      where: { state: 'PENDING', nextAttemptAt: { lte: now } },
+      where: { state: 'PENDING', nextAttemptAt: { lte: now }, subscription: { accessOperations: { none: pendingRotation } } },
       orderBy: [{ nextAttemptAt: 'asc' }, { id: 'asc' }],
       select: { id: true, expiresAt: true, subscriptionId: true },
     });
