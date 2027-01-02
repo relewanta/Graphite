@@ -13,15 +13,16 @@ export class MiniappError extends Error {
   }
 }
 
-async function request(initData: string, path: string, method: 'GET' | 'POST', check = false, body?: object): Promise<unknown> {
+async function request(initData: string, path: string, method: 'GET' | 'POST', check = false, body?: object, signal?: AbortSignal): Promise<unknown> {
   let response: Response;
   try {
     response = await fetch(`/api/miniapp${path}`, {
       method,
       headers: { Authorization: `tma ${initData}`, ...(body ? { 'Content-Type': 'application/json' } : {}) },
-      body: body ? JSON.stringify(body) : undefined, cache: 'no-store',
+      body: body ? JSON.stringify(body) : undefined, cache: 'no-store', signal,
     });
-  } catch {
+  } catch (error) {
+    if (signal?.aborted) throw error;
     throw new MiniappError(503, check);
   }
   if (!response.ok) {
@@ -171,8 +172,8 @@ function deviceStatus(input: unknown): DeviceStatus | undefined {
   return { limit, renewalDevices, offers: parsedOffers, nextLimit, canReduce, requestedLimit, scheduled: parsedSchedule, updating };
 }
 
-export async function fetchStatus(initData: string): Promise<MiniappStatus> {
-  const data = await request(initData, '', 'GET');
+export async function fetchStatus(initData: string, signal?: AbortSignal): Promise<MiniappStatus> {
+  const data = await request(initData, '', 'GET', false, undefined, signal);
   if (data && typeof data === 'object' && 'access' in data && 'billing' in data) {
     const billing = data.billing;
     if (billing === null) {
@@ -195,8 +196,8 @@ export async function fetchStatus(initData: string): Promise<MiniappStatus> {
   return { access: access(data), billing: null };
 }
 
-export async function fetchWhiteQuota(initData: string): Promise<WhiteQuota | null> {
-  const data = await request(initData, '/white-traffic', 'GET');
+export async function fetchWhiteQuota(initData: string, signal?: AbortSignal): Promise<WhiteQuota | null> {
+  const data = await request(initData, '/white-traffic', 'GET', false, undefined, signal);
   if (data && typeof data === 'object' && 'quota' in data) {
     const quota = data.quota;
     if (quota === null) return null;
@@ -244,8 +245,8 @@ function attachedDevice(value: unknown): value is AttachedDevice {
   });
 }
 
-export async function fetchAttachedDevices(initData: string) {
-  const value = await request(initData, '/devices', 'GET');
+export async function fetchAttachedDevices(initData: string, signal?: AbortSignal) {
+  const value = await request(initData, '/devices', 'GET', false, undefined, signal);
   if (!value || typeof value !== 'object' || !('limit' in value) || !positiveInteger(value.limit) ||
       !('devices' in value) || !Array.isArray(value.devices) || !value.devices.every(attachedDevice)) {
     throw new MiniappError(502);
@@ -262,8 +263,8 @@ function accessOperation(value: unknown) {
   return { id: value.id, kind: value.kind, status: value.status };
 }
 
-export async function fetchAccessOperation(initData: string, id?: string) {
-  const value = await request(initData, id ? `/access-operations/${encodeURIComponent(id)}` : '/access-operations', 'GET');
+export async function fetchAccessOperation(initData: string, id?: string, signal?: AbortSignal) {
+  const value = await request(initData, id ? `/access-operations/${encodeURIComponent(id)}` : '/access-operations', 'GET', false, undefined, signal);
   return value === null ? null : accessOperation(value);
 }
 

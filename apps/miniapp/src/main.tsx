@@ -19,7 +19,9 @@ const webApp = window.Telegram?.WebApp;
 const initData = webApp?.initData;
 syncTheme(webApp);
 onlineManager.setOnline(navigator.onLine);
-const client = new QueryClient();
+const client = new QueryClient({ defaultOptions: { queries: {
+  refetchOnWindowFocus: false, refetchOnReconnect: false,
+} } });
 
 createRoot(root).render(
   <QueryClientProvider client={client}>

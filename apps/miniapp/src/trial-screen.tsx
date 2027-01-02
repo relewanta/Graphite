@@ -4,7 +4,6 @@ import { useTrial } from './use-trial';
 import { MiniappError } from './trial-api';
 import { MainAccess } from './main-access';
 import { AccessOperations } from './access-operations';
-import { useAccessOperations } from './use-access-operations';
 
 const priceFormat = new Intl.NumberFormat('ru', { style: 'currency', currency: 'RUB' });
 const dateFormat = new Intl.DateTimeFormat('ru', { dateStyle: 'medium', timeStyle: 'short' });
@@ -36,13 +35,11 @@ function OrderResult({ result }: { result: BillingResult }) {
 }
 
 export function TrialScreen({ initData }: { initData: string }) {
-  const { trial, activation, expired, online, remaining, quota } = useTrial(initData);
+  const { trial, activation, controls, active, expired, online, remaining, refresh, quota } = useTrial(initData);
   const [quantity, setQuantity] = useState(1);
   const busy = !online || activation.isPending;
-  const error = activation.error ?? trial.error;
+  const error = activation.error ?? (trial.data ? null : trial.error);
   const state = trial.data?.access;
-  const active = state?.status === 'issued' && Date.parse(state.expiresAt) > Date.now();
-  const controls = useAccessOperations(initData, active, !!state && state.status !== 'available' && !expired);
   const rotating = state?.status === 'rotating' ||
     (controls.operation.data?.kind === 'rotate' && controls.operation.data.status === 'pending');
   const billing = trial.data?.billing;
@@ -63,11 +60,11 @@ export function TrialScreen({ initData }: { initData: string }) {
     <>
       {!online && <p role="status">Нет сети. Показаны последние загруженные данные.</p>}
       {online && error && <p role="alert">{error instanceof MiniappError ? error.message : "Не удалось обновить данные. Попробуйте ещё раз."}</p>}
-      {!state && <button type="button" disabled={!online} onClick={() => void trial.refetch()}>Повторить запрос</button>}
+      {!state && <button type="button" disabled={!online} onClick={() => void refresh()}>Повторить запрос</button>}
       {state && (
         <MainAccess access={rotating ? { status: 'rotating' } : state} busy={busy} onActivate={() => activation.mutate({ type: 'trial' })} />
       )}
-      <AccessOperations controls={controls} active={active} rotating={rotating} online={online} />
+      <AccessOperations controls={controls} active={active} rotating={rotating} online={online} refresh={refresh} />
       {white && (white.canBuy || white.status !== 'unissued') && (
         <section aria-label="Белые списки">
           <h2>Белые списки</h2>
@@ -113,7 +110,7 @@ export function TrialScreen({ initData }: { initData: string }) {
             <>
               <p>При снижении привязки основной подписки сбросятся. Обновите подписку на нужных устройствах.</p>
               {devices.requestedLimit !== null && <p>Запрошен лимит {devices.requestedLimit} со следующего продления.</p>}
-              <form key={devices.nextLimit} onSubmit={(event) => {
+              <form key={`${devices.nextLimit}:${devices.requestedLimit}`} onSubmit={(event) => {
                 event.preventDefault();
                 const limit = Number(new FormData(event.currentTarget).get('limit'));
                 activation.mutate({ type: 'reduce-devices', limit });
@@ -142,7 +139,7 @@ export function TrialScreen({ initData }: { initData: string }) {
                 ? 'Продлить подписку' : 'Купить подписку'}
             </button>
           )}
-          {!order && result && !activation.isPending &&
+          {!order && result &&
             <OrderResult result={billing.order ? { ...result, expired: true } : result} />}
           {order && (
             <>

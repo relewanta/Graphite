@@ -1,10 +1,13 @@
 type ColorScheme = 'light' | 'dark';
+type TelegramEvent = 'themeChanged' | 'activated' | 'deactivated';
 
 export interface TelegramWebApp {
   initData: string;
   ready(): void;
   colorScheme?: ColorScheme;
-  onEvent?(event: 'themeChanged', listener: () => void): void;
+  isActive?: boolean;
+  onEvent?(event: TelegramEvent, listener: () => void): void;
+  offEvent?(event: TelegramEvent, listener: () => void): void;
 }
 
 export function syncTheme(webApp: TelegramWebApp | undefined) {

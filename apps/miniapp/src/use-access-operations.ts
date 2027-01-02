@@ -1,28 +1,36 @@
-import { useEffect, useRef } from 'react';
+import { useRef } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import type { MiniappStatus } from '@graphite/shared';
+import { miniappKeys } from './miniapp-refresh';
+import type { RefreshMiniapp } from './miniapp-refresh';
 import { changeAccess, fetchAccessOperation, fetchAttachedDevices, MiniappError } from './trial-api';
 
-export function useAccessOperations(initData: string, active: boolean, enabled: boolean) {
+export function useAccessOperations(
+  initData: string, active: boolean, enabled: boolean, refresh: RefreshMiniapp, onError: (error: unknown) => void,
+) {
   const client = useQueryClient();
-  const subscriptionKey = ['subscription', initData];
-  const devicesKey = ['attached-devices', initData];
-  const operationKey = ['access-operation', initData];
+  const keys = miniappKeys(initData);
   const attempted = useRef<{ id: string; deviceId: string | null } | null>(null);
   const devices = useQuery({
-    queryKey: devicesKey,
-    queryFn: () => fetchAttachedDevices(initData),
+    queryKey: keys.devices,
+    queryFn: ({ signal }) => fetchAttachedDevices(initData, signal).catch((error: unknown) => {
+      onError(error);
+      throw error;
+    }),
     retry: false,
     enabled: enabled && active,
   });
   const operation = useQuery({
-    queryKey: operationKey,
+    queryKey: keys.operation,
     enabled,
-    queryFn: async () => {
-      const current = client.getQueryData<Awaited<ReturnType<typeof fetchAccessOperation>>>(operationKey);
-      return fetchAccessOperation(initData, current?.status === 'pending' ? current.id : undefined);
+    queryFn: ({ signal }) => {
+      const current = client.getQueryData<Awaited<ReturnType<typeof fetchAccessOperation>>>(keys.operation);
+      return fetchAccessOperation(initData, current?.status === 'pending' ? current.id : undefined, signal).catch((error: unknown) => {
+        onError(error);
+        throw error;
+      });
     },
-    refetchInterval: ({ state }) => state.data?.status === 'pending' ? 1_000 : false,
+    retry: false,
   });
   const change = useMutation({
     mutationFn: (deviceId: string | null) => {
@@ -33,26 +41,22 @@ export function useAccessOperations(initData: string, active: boolean, enabled: 
     },
     onSuccess: async (accepted) => {
       attempted.current = null;
-      await client.cancelQueries({ queryKey: operationKey });
+      await client.cancelQueries({ queryKey: keys.operation });
       if (accepted.kind === 'rotate') {
-        await client.cancelQueries({ queryKey: subscriptionKey });
-        client.setQueryData<MiniappStatus>(subscriptionKey, (data) => data && {
+        await client.cancelQueries({ queryKey: keys.status });
+        client.setQueryData<MiniappStatus>(keys.status, (data) => data && {
           ...data, access: { status: 'rotating' },
         });
       }
-      client.setQueryData(operationKey, accepted);
+      client.setQueryData(keys.operation, accepted);
     },
     onError: (error) => {
       if (error instanceof MiniappError && error.status < 500) attempted.current = null;
-      void client.invalidateQueries({ queryKey: operationKey });
-      void client.invalidateQueries({ queryKey: subscriptionKey });
+      onError(error);
+    },
+    onSettled: async (_data, error) => {
+      if (!(error instanceof MiniappError && error.status === 401)) await refresh('all', true);
     },
   });
-  const result = operation.data;
-  useEffect(() => {
-    if (result?.status !== 'completed') return;
-    void client.invalidateQueries({ queryKey: ['attached-devices', initData] });
-    void client.invalidateQueries({ queryKey: ['subscription', initData] });
-  }, [client, initData, result]);
   return { devices, operation, change };
 }

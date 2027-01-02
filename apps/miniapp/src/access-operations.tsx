@@ -1,12 +1,14 @@
 import { useState } from 'react';
 import { MiniappError } from './trial-api';
+import type { RefreshMiniapp } from './miniapp-refresh';
 import type { useAccessOperations } from './use-access-operations';
 
-export function AccessOperations({ controls, active, rotating, online }: {
+export function AccessOperations({ controls, active, rotating, online, refresh }: {
   controls: ReturnType<typeof useAccessOperations>;
   active: boolean;
   rotating: boolean;
   online: boolean;
+  refresh: RefreshMiniapp;
 }) {
   const [confirm, setConfirm] = useState(false);
   const { devices, operation, change } = controls;
@@ -22,13 +24,13 @@ export function AccessOperations({ controls, active, rotating, online }: {
       {active && !rotating && (
         <>
           {online && devices.isPending && <p role="status">Загружаем устройства…</p>}
-          {online && devices.isError && (
+          {online && devices.isError && !devices.data && (
             <>
               <p role="alert">Не удалось загрузить список устройств.</p>
-              <button type="button" disabled={!online} onClick={() => void devices.refetch()}>Повторить запрос</button>
+              <button type="button" onClick={() => void refresh()}>Повторить запрос</button>
             </>
           )}
-          {devices.data && (!devices.isError || !online) && (
+          {devices.data && (
             <>
               <p>Лимит устройств — {devices.data.limit}.</p>
               {devices.data.devices.length >= devices.data.limit && <p>Все слоты устройств заняты.</p>}
