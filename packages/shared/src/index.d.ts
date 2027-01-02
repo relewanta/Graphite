@@ -15,10 +15,17 @@ export interface BillingOrder {
   kind: 'SUBSCRIPTION' | 'TRAFFIC_PACKAGE' | 'DEVICE_ADDON';
   state: 'CREATING' | 'WAITING' | 'CLOSING' | 'UNKNOWN' | 'CLOSED' | 'PAID' | 'REVIEW';
   amountKopecks: number;
+  trafficBytes?: number;
   url: string | null;
   deadline: string | null;
   canCancel: boolean;
   transactionPending: boolean;
+}
+
+export interface BillingResult extends Pick<BillingOrder, 'id' | 'kind' | 'state' | 'amountKopecks' | 'trafficBytes'> {
+  paymentConfirmed: boolean;
+  fulfillment: 'pending' | 'issued' | 'review' | null;
+  expired: boolean;
 }
 
 export interface WhiteStatus {
@@ -44,6 +51,6 @@ export interface DeviceStatus {
 
 export interface MiniappStatus {
   access: AccessStatus;
-  white?: WhiteStatus & { package: { bytes: number; priceKopecks: number } | null; canBuy: boolean };
-  billing: { priceKopecks: number; order: BillingOrder | null; devices?: DeviceStatus } | null;
+  white?: WhiteStatus & { packages: { bytes: number; priceKopecks: number }[]; canBuy: boolean };
+  billing: { priceKopecks: number; order: BillingOrder | null; result: BillingResult | null; devices?: DeviceStatus } | null;
 }

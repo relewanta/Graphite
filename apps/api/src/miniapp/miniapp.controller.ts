@@ -22,8 +22,14 @@ export class MiniappController {
 
   @Post('white-traffic/package')
   @HttpCode(200)
-  buyWhitePackage(@Req() request: MiniappRequest) {
-    return this.miniapp.buyWhitePackage(request.telegramId);
+  buyWhitePackage(@Req() request: MiniappRequest, @Body() body: unknown) {
+    // Older miniapp sessions buy the first package without sending a body.
+    if (body === undefined || (body && typeof body === 'object' && !Array.isArray(body) && Object.keys(body).length === 0)) {
+      return this.miniapp.buyWhitePackage(request.telegramId);
+    }
+    if (!body || typeof body !== 'object' || !('bytes' in body) || typeof body.bytes !== 'number' ||
+        !Number.isSafeInteger(body.bytes) || body.bytes <= 0) throw new BadRequestException();
+    return this.miniapp.buyWhitePackage(request.telegramId, body.bytes);
   }
 
   @Get('devices')

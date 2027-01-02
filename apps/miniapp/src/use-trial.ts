@@ -1,6 +1,6 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useState, useSyncExternalStore } from 'react';
 import type { MiniappStatus } from '@graphite/shared';
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { onlineManager, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { activateTrial, changeOrder, fetchStatus, fetchWhiteQuota, MiniappError } from './trial-api';
 import type { OrderAction } from './trial-api';
 
@@ -8,8 +8,12 @@ function unauthorized(error: unknown) {
   return error instanceof MiniappError && error.status === 401;
 }
 
+const subscribeToNetwork = (changed: () => void) => onlineManager.subscribe(changed);
+const isOnline = () => onlineManager.isOnline();
+
 export function useTrial(initData: string) {
   const client = useQueryClient();
+  const online = useSyncExternalStore(subscribeToNetwork, isOnline);
   const [expired, setExpired] = useState(false);
   const queryKey = ['subscription', initData] as const;
   const trial = useQuery({
@@ -27,7 +31,8 @@ export function useTrial(initData: string) {
     refetchInterval: ({ state }) => {
       const access = state.data?.access;
       if (expired || unauthorized(state.error)) return false;
-      if (state.data?.billing?.order || state.data?.billing?.devices?.updating || state.data?.white?.status === 'updating' ||
+      if (state.data?.billing?.order || state.data?.billing?.result?.fulfillment === 'pending' ||
+          state.data?.billing?.devices?.updating || state.data?.white?.status === 'updating' ||
           access?.status === 'pending' || access?.status === 'updating' || access?.status === 'rotating') return 2_000;
       if (state.data?.billing) return 10_000;
       if (access?.status === 'issued' && Date.parse(access.expiresAt) > Date.now()) {
@@ -80,5 +85,5 @@ export function useTrial(initData: string) {
     return () => window.clearInterval(timer);
   }, [deadline, expired]);
   const remaining = deadline ? Math.max(0, Math.ceil((Date.parse(deadline) - Math.max(now, Date.now())) / 1_000)) : 0;
-  return { trial, activation, expired, remaining, quota: quota.isError ? null : quota.data };
+  return { trial, activation, expired, online, remaining, quota: quota.isError && online ? null : quota.data };
 }

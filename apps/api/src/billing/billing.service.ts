@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { ConflictException, HttpException, HttpStatus, NotFoundException, ServiceUnavailableException } from '@nestjs/common';
-import type { BillingOrder } from '@graphite/shared';
+import type { BillingOrder, BillingResult } from '@graphite/shared';
 import { DatabaseService } from '../database.service.js';
 import type { readBillingConfig } from '../env.js';
 import type { BillingCallback, Order, OrderKind, OrderState, Payment, Prisma } from '../generated/prisma/client.js';
@@ -44,6 +44,7 @@ function describe(order: StoredOrder): BillingOrder {
   return {
     id: order.id, state: order.state, amountKopecks: order.amountKopecks,
     kind: order.kind,
+    ...(order.kind === 'TRAFFIC_PACKAGE' ? { trafficBytes: Number(order.trafficBytes) } : {}),
     url: open && order.state === 'WAITING' ? order.linkUrl : null,
     deadline: order.linkExpiresAt.toISOString(),
     canCancel: open,
@@ -64,13 +65,15 @@ export class BillingService {
   }
 
   async overview(userId: string | undefined) {
+    const now = new Date();
     const order = userId ? await this.database.client.order.findFirst({
-      where: { userId, hiddenAt: null, linkExpiresAt: { gt: new Date() } },
+      where: { userId }, orderBy: { sequence: 'desc' },
       include: { payment: true },
     }) : null;
-    const visible = order ? await this.present(order) : null;
-    const now = new Date();
-    const terms = await this.subscriptions.deviceTerms(userId, now);
+    const [visible, terms] = await Promise.all([
+      order && !order.hiddenAt && order.linkExpiresAt > now ? this.present(order) : null,
+      this.subscriptions.deviceTerms(userId, now),
+    ]);
     const renewalDevices = Math.max(PLAN_DEVICES, terms.nextLimit - terms.toRemove);
     const { devicePriceKopecks } = this.config;
     const remainingMs = terms.paidUntil ? terms.paidUntil.getTime() - now.getTime() : 0;
@@ -87,6 +90,7 @@ export class BillingService {
     const updating = remainingMs > 0 && terms.updating;
     return {
       priceKopecks: this.renewalPrice(renewalDevices), order: visible?.canCancel ? visible : null,
+      result: order ? await this.result(order, terms, now) : null,
       devices: {
         limit: terms.limit, renewalDevices, offers,
         nextLimit: terms.nextLimit, canReduce: terms.paidUntil !== null && terms.nextLimit > PLAN_DEVICES,
@@ -97,13 +101,47 @@ export class BillingService {
     };
   }
 
+  private async result(order: StoredOrder, terms: Awaited<ReturnType<TrialsService['deviceTerms']>>, now: Date): Promise<BillingResult> {
+    const { id, kind, state, amountKopecks, trafficBytes } = describe(order);
+    const paymentConfirmed = !!order.appliedAt || order.payment?.status === 'CONFIRMED';
+    let fulfillment: BillingResult['fulfillment'] = null;
+    if (paymentConfirmed) {
+      fulfillment = !order.appliedAt ? 'review' : await this.isIssued(order, terms) ? 'issued' : 'pending';
+    }
+    return { id, kind, state, amountKopecks, trafficBytes, paymentConfirmed, fulfillment,
+      expired: order.linkExpiresAt <= (order.hiddenAt ?? now),
+    };
+  }
+
+  private async isIssued(order: StoredOrder, terms: Awaited<ReturnType<TrialsService['deviceTerms']>>) {
+    const { subscriptionId } = terms;
+    if (!subscriptionId || !order.appliedAt) return false;
+    const db = this.database.client;
+    if (order.kind === 'TRAFFIC_PACKAGE') {
+      const white = await this.white.fulfillment(subscriptionId, db);
+      return !!white?.issuedAt && white.issuedAt > order.appliedAt;
+    }
+    if (order.kind === 'DEVICE_ADDON' && order.deviceTermEndsAt && order.deviceTermEndsAt > order.appliedAt && terms.updating) {
+      return false;
+    }
+    if (!order.accessExpiresAt) return true;
+    const [main, white] = await Promise.all([
+      this.subscriptions.provisioningTarget(subscriptionId),
+      this.config.whitePackages ? this.white.fulfillment(subscriptionId, db) : null,
+    ]);
+    return !!main.expiresAt && main.expiresAt >= order.accessExpiresAt &&
+      (!white || (!!white.expiresAt && white.expiresAt >= order.accessExpiresAt));
+  }
+
   async start(
-    userId: string, telegramId: number, replaces?: string, kind: OrderKind = 'SUBSCRIPTION', quantity?: number,
+    userId: string, telegramId: number, replaces?: string, kind: OrderKind = 'SUBSCRIPTION', quantity?: number, packageBytes?: number,
   ): Promise<BillingOrder> {
     const { order, created } = await this.database.client.$transaction(async (tx) => {
       await lockUser(tx, userId);
       const replaced = replaces
-        ? await tx.order.findFirst({ where: { id: replaces, userId }, select: { kind: true, devices: true } })
+        ? await tx.order.findFirst({ where: { id: replaces, userId }, select: {
+          kind: true, devices: true, trafficBytes: true, amountKopecks: true,
+        } })
         : null;
       if (replaces && !replaced) throw new NotFoundException();
       const orderKind = replaced?.kind ?? kind;
@@ -111,9 +149,20 @@ export class BillingService {
       const current = await tx.order.findFirst({ where: { userId, hiddenAt: null }, include: { payment: true } });
       if (current && current.linkExpiresAt > now && current.id !== replaces) return { order: current, created: false };
 
-      const whitePackage = orderKind === 'TRAFFIC_PACKAGE' ? this.config.whitePackage : undefined;
+      let trafficBytes = 0n;
+      let amountKopecks = this.config.priceKopecks;
       if (orderKind === 'TRAFFIC_PACKAGE') {
-        if (!whitePackage) throw new NotFoundException();
+        const packages = this.config.whitePackages;
+        if (!packages?.length) throw new NotFoundException();
+        if (replaced) {
+          trafficBytes = replaced.trafficBytes;
+          amountKopecks = replaced.amountKopecks;
+        } else {
+          const offer = packageBytes === undefined ? packages[0] : packages.find(({ bytes }) => bytes === packageBytes);
+          if (!offer) throw new NotFoundException('Пакет трафика недоступен.');
+          trafficBytes = BigInt(offer.bytes);
+          amountKopecks = offer.priceKopecks;
+        }
         if (!await this.subscriptions.confirmedAccess(userId, now, tx)) {
           throw new ConflictException('Для покупки трафика нужна активная подписка.');
         }
@@ -122,7 +171,6 @@ export class BillingService {
       const terms = await this.subscriptions.deviceTerms(userId, now, tx);
       let devices = PLAN_DEVICES;
       let days = 0;
-      let amountKopecks = whitePackage?.priceKopecks ?? this.config.priceKopecks;
       let deviceTermEndsAt: Date | null = null;
       let reductionVersion: number | null = null;
       if (orderKind === 'DEVICE_ADDON') {
@@ -161,7 +209,7 @@ export class BillingService {
           id, userId, telegramId: BigInt(telegramId), amountKopecks, kind: orderKind,
           days, devices, mainSquadUuid: this.config.mainSquadUuid,
           deviceBaseline: orderKind === 'SUBSCRIPTION' ? terms.limit : null, deviceTermEndsAt, reductionVersion,
-          trafficBytes: BigInt(whitePackage?.bytes ?? 0),
+          trafficBytes,
           idempotencyKey: randomUUID(), requestBody, linkExpiresAt, createdAt: now, nextCheckAt: now,
         },
         include: { payment: true },
@@ -243,7 +291,7 @@ export class BillingService {
     const scopes: Prisma.OrderWhereInput[] = [{ OR: [
       { accessExpiresAt: { gt: now } }, { kind: 'DEVICE_ADDON', deviceTermEndsAt: { gt: now } },
     ] }];
-    if (this.config.whitePackage) {
+    if (this.config.whitePackages) {
       const activeUsers = await this.subscriptions.activeAccessUsers(now);
       for (let offset = 0; offset < activeUsers.length; offset += 500) {
         scopes.push({ kind: 'TRAFFIC_PACKAGE', userId: { in: activeUsers.slice(offset, offset + 500) } });
@@ -282,7 +330,7 @@ export class BillingService {
       return 'Remnawave пока не выдала основной доступ';
     }
     if (!access) return null;
-    const white = this.config.whitePackage ? await this.white.fulfillment(subscription.id, tx) : null;
+    const white = this.config.whitePackages ? await this.white.fulfillment(subscription.id, tx) : null;
     if (order.kind === 'TRAFFIC_PACKAGE') {
       return !white?.issuedAt || white.issuedAt < appliedAt ? 'Remnawave пока не выдала пакет трафика' : null;
     }
@@ -532,9 +580,12 @@ export class BillingService {
     const appliedAt = new Date();
     if (order.kind === 'TRAFFIC_PACKAGE') {
       const subscription = await this.subscriptions.subscriptionId(tx, order.userId);
-      if (subscription && order.days === 0 && order.devices === PLAN_DEVICES &&
-          await this.white.addPackage(tx, subscription.id, order.telegramId, order.trafficBytes, appliedAt)) {
-        return this.finish(tx, order, 'PAID', appliedAt, { appliedAt });
+      if (subscription && order.days === 0 && order.devices === PLAN_DEVICES) {
+        const previous = await this.white.fulfillment(subscription.id, tx);
+        const queuedAt = previous?.issuedAt && previous.issuedAt > appliedAt ? previous.issuedAt : appliedAt;
+        if (await this.white.addPackage(tx, subscription.id, order.telegramId, order.trafficBytes, queuedAt)) {
+          return this.finish(tx, order, 'PAID', appliedAt, { appliedAt: queuedAt });
+        }
       }
     }
     if (order.kind === 'DEVICE_ADDON' && order.days === 0 && order.trafficBytes === 0n && order.deviceTermEndsAt &&

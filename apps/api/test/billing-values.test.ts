@@ -24,6 +24,10 @@ it('prorates the whole device purchase in UTC and applies the one-ruble minimum'
   const { devicePurchasePrice, renewalPrice } = await import('../src/billing/billing-values.js');
   const day = 86_400_000;
   expect(devicePurchasePrice(100, 1, 1)).toBe(100);
+  expect(devicePurchasePrice(100, 3, 15 * day)).toBe(150);
+  expect(devicePurchasePrice(100, 3, 15 * day + 1)).toBe(151);
+  expect(devicePurchasePrice(4_900, 1, 15 * day + 1)).toBe(2_451);
+  expect(renewalPrice(19_900, 4_900, 4)).toBe(24_800);
   expect(devicePurchasePrice(100, 2, 60 * day)).toBe(400);
   expect(devicePurchasePrice(101, 2, 15 * day + 1)).toBe(102);
   expect(renewalPrice(500, 100, 10)).toBe(1200);

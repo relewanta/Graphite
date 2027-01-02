@@ -37,7 +37,11 @@ const publicPanel = { fetchProfile: vi.fn<PanelSubscriptionClient['fetchProfile'
 
 const config = {
   baseUrl: 'https://platega.example.test', merchantId: randomUUID(), secret: 'fixture-only',
-  whitePackage: { bytes: packageBytes, priceKopecks: packagePrice },
+  whitePackages: [
+    { bytes: packageBytes, priceKopecks: packagePrice },
+    { bytes: 50 * trialBytes, priceKopecks: 100 },
+    { bytes: 100 * trialBytes, priceKopecks: 100 },
+  ],
   priceKopecks: 100, devicePriceKopecks: 100, adminTelegramId: 99, retryWindowMs: 120_000,
   miniappUrl: 'https://graphite.example.test', mainSquadUuid: '56e53ade-2182-46cf-a3af-5b1887d7e276',
 };
@@ -68,9 +72,14 @@ const provider = {
     if (known) return getLink(known);
     const input = JSON.parse(body);
     const order = await database.client.order.findUniqueOrThrow({ where: { id: input.orderId } });
-    const price = order.kind === 'TRAFFIC_PACKAGE' ? packagePrice : order.kind === 'SUBSCRIPTION'
-      ? config.priceKopecks + (order.devices - 3) * config.devicePriceKopecks
-      : order.amountKopecks;
+    let price = order.amountKopecks;
+    if (order.kind === 'TRAFFIC_PACKAGE') {
+      const offer = config.whitePackages.find(({ bytes }) => BigInt(bytes) === order.trafficBytes);
+      if (!offer) throw new Error('Missing fixture package');
+      price = offer.priceKopecks;
+    } else if (order.kind === 'SUBSCRIPTION') {
+      price = config.priceKopecks + (order.devices - 3) * config.devicePriceKopecks;
+    }
     expect(input).toMatchObject({
       usageMode: 1, paymentMode: 1, paymentMethod: 2, currency: 'RUB',
       minAmount: (price / 100).toFixed(2), maxAmount: (price / 100).toFixed(2), payload: input.orderId,
@@ -209,9 +218,18 @@ it('defaults to disabled and validates positive prices when enabled', () => {
     BILLING_ENABLED: 'true', PLATEGA_MERCHANT_ID: config.merchantId, PLATEGA_SECRET: config.secret,
     PLAN_PRICE_KOPECKS: '100', DEVICE_PRICE_KOPECKS: '100', BILLING_ADMIN_TELEGRAM_ID: '99', MINIAPP_URL: config.miniappUrl,
     REMNAWAVE_MAIN_SQUAD_UUID: config.mainSquadUuid, REMNAWAVE_WHITE_SQUAD_UUID: whiteSquad,
-    WHITE_TRAFFIC_PACKAGE_BYTES: '10737418240', WHITE_TRAFFIC_PACKAGE_PRICE_KOPECKS: '100',
+    WHITE_TRAFFIC_10_GB_PRICE_KOPECKS: '100', WHITE_TRAFFIC_50_GB_PRICE_KOPECKS: '100',
+    WHITE_TRAFFIC_100_GB_PRICE_KOPECKS: '100',
   };
-  expect(readBillingConfig(env)).toMatchObject({ devicePriceKopecks: 100, whitePackage: { bytes: packageBytes, priceKopecks: 100 } });
+  expect(readBillingConfig(env)).toMatchObject({ priceKopecks: 100, devicePriceKopecks: 100,
+    whitePackages: [10, 50, 100].map((gb) => ({ bytes: gb * trialBytes, priceKopecks: 100 })),
+  });
+  expect(readBillingConfig({ ...env, PLAN_PRICE_KOPECKS: '19900', DEVICE_PRICE_KOPECKS: '4900',
+    WHITE_TRAFFIC_10_GB_PRICE_KOPECKS: '1000', WHITE_TRAFFIC_50_GB_PRICE_KOPECKS: '5000',
+    WHITE_TRAFFIC_100_GB_PRICE_KOPECKS: '10000',
+  })).toMatchObject({ priceKopecks: 19_900, devicePriceKopecks: 4_900,
+    whitePackages: [10, 50, 100].map((gb) => ({ bytes: gb * trialBytes, priceKopecks: gb * 100 })),
+  });
   expect(() => readBillingConfig({ ...env, DEVICE_PRICE_KOPECKS: '0' })).toThrow(/DEVICE_PRICE_KOPECKS/);
   expect(() => readBillingConfig({ ...env, REMNAWAVE_WHITE_SQUAD_UUID: config.mainSquadUuid })).toThrow(/must differ/);
 });
@@ -573,6 +591,7 @@ async function issuedTrial(telegramId: number, expiresAt: Date) {
 it('holds the paid package alert until access is active and skips an already confirmed package', async () => {
   const telegramId = 149;
   const subscriptionId = await issuedTrial(telegramId, new Date(Date.now() + 60_000));
+  expect(await (await request(telegramId)).json()).toMatchObject({ white: { packages: config.whitePackages, canBuy: true } });
   const order: BillingOrder = await (await request(telegramId, '/white-traffic/package')).json();
   consume(await linkFor(order), 'CONFIRMED');
   expect((await billing.operate(order.id, 'recheck')).state).toBe('PAID');
@@ -598,13 +617,17 @@ it('shares the invoice slot across products, preserves the package on replacemen
   const main = await start(telegramId);
   expect(await (await request(telegramId, path)).json()).toMatchObject({ id: main.id, kind: 'SUBSCRIPTION' });
   await request(telegramId, `/orders/${main.id}/cancel`);
-  const first: BillingOrder = await (await request(telegramId, path)).json();
+  expect((await request(telegramId, path, undefined, { bytes: '42' })).status).toBe(400);
+  expect((await request(telegramId, path, undefined, { bytes: 42 })).status).toBe(404);
+  const selectedBytes = 100 * trialBytes;
+  const first: BillingOrder = await (await request(telegramId, path, undefined, { bytes: selectedBytes, priceKopecks: 1 })).json();
+  expect(first).toMatchObject({ amountKopecks: 100, trafficBytes: selectedBytes });
   const firstLink = await linkFor(first);
   const firstPayment = consume(firstLink, 'PENDING');
   const second: BillingOrder = await (await request(telegramId, `/orders/${first.id}/replace`)).json();
-  expect(second).toMatchObject({ kind: 'TRAFFIC_PACKAGE', amountKopecks: packagePrice });
+  expect(second).toMatchObject({ kind: 'TRAFFIC_PACKAGE', amountKopecks: 100, trafficBytes: selectedBytes });
   expect(await database.client.order.findUniqueOrThrow({ where: { id: first.id } })).toMatchObject({
-    trafficBytes: BigInt(packageBytes), days: 0,
+    trafficBytes: BigInt(selectedBytes), days: 0,
   });
   const secondLink = await linkFor(second);
   const secondPayment = consume(secondLink, 'CONFIRMED');
@@ -623,7 +646,7 @@ it('shares the invoice slot across products, preserves the package on replacemen
   expect((await callback(secondLink, secondPayment)).status).toBe(200);
   await Promise.all([processCallbacks(first.id), processCallbacks(second.id), billing.operate(renewal.id, 'recheck')]);
   const pending = await database.client.whiteAccess.findUniqueOrThrow({ where: { subscriptionId } });
-  expect(pending.targetBytes).toBe(BigInt(trialBytes + 2 * packageBytes));
+  expect(pending.targetBytes).toBe(BigInt(trialBytes + 2 * selectedBytes));
   expect(await white.processNext(trials)).toBe(true);
   expect(whitePanel.provisionWhite).not.toHaveBeenCalled();
 
@@ -665,12 +688,16 @@ it('caches the authenticated white quota, refreshes after issuance and leaves th
   const order: BillingOrder = await (await request(telegramId, '/white-traffic/package')).json();
   consume(await linkFor(order), 'CONFIRMED');
   expect((await billing.operate(order.id, 'recheck')).state).toBe('PAID');
+  expect(await (await request(telegramId)).json()).toMatchObject({
+    billing: { order: null, result: { id: order.id, paymentConfirmed: true, fulfillment: 'pending' } },
+  });
   await white.processNext(trials);
   whitePanel.whiteTraffic.mockRejectedValueOnce(new Error('Panel offline'));
   expect(await (await request(telegramId, '/white-traffic')).json()).toEqual({ quota: null });
   expect(whitePanel.whiteTraffic).toHaveBeenCalledTimes(2);
   expect(await (await request(telegramId)).json()).toMatchObject({
     access: { status: 'issued' }, white: { status: 'issued', canBuy: true, revision: 2 },
+    billing: { order: null, result: { id: order.id, paymentConfirmed: true, fulfillment: 'issued' } },
   });
   expect(await database.client.whiteAccess.findUniqueOrThrow({ where: { subscriptionId } })).toMatchObject({
     targetBytes: BigInt(trialBytes + packageBytes),
@@ -918,12 +945,16 @@ it('does not expect white provisioning after a paid purchase without trial or tr
   const order = await start(telegramId);
   const applied = await confirmDeviceOrder(order);
   expect(applied).toMatchObject({ state: 'PAID', accessExpiresAt: expect.any(Date) });
+  expect(await (await request(telegramId)).json()).toMatchObject({
+    billing: { result: { id: order.id, paymentConfirmed: true, fulfillment: 'pending' } },
+  });
   const subscription = await database.client.subscription.findUniqueOrThrow({ where: { userId: applied.userId } });
   await Promise.all(Array.from({ length: 2 }, () => database.client.$transaction((tx) => trials.confirm(tx,
     subscription.id, applied.accessExpiresAt!, { id: telegramId, subscriptionUrl: 'https://vpn.example.test/main' },
     BigInt(telegramId), false, new Date()))));
   const first: MiniappStatus = await (await request(telegramId)).json();
   expect(first).toMatchObject({ access: { status: 'issued', paid: true }, white: { status: 'unissued', canBuy: true } });
+  expect(first.billing?.result).toMatchObject({ id: order.id, paymentConfirmed: true, fulfillment: 'issued' });
   expect(await database.client.whiteAccess.findUnique({ where: { subscriptionId: subscription.id } })).toBeNull();
   await billing.reportOverdueAccess(new Date(Date.now() + 660_000));
   expect(await database.client.billingNotice.findFirst({ where: { orderId: order.id } })).toBeNull();
@@ -1029,4 +1060,25 @@ it('serves a single profile URL, keeps known zero white quota distinct from fail
   const limited = await download(otherToken);
   expect(limited.status).toBe(429);
   expect(Number(limited.headers.get('retry-after'))).toBeGreaterThan(0);
+});
+
+it('quotes and charges one ruble near expiry, then waits for device provisioning', async () => {
+  const telegramId = 173;
+  const expiry = new Date(Date.now() + 60_000);
+  const subscriptionId = await issuePaidDevices(telegramId, 3, expiry);
+  expect(await (await request(telegramId)).json()).toMatchObject({
+    billing: { devices: { offers: expect.arrayContaining([{ quantity: 1, amountKopecks: 100, renewalKopecks: 200 }]) } },
+  });
+  const order = await addon(telegramId, 1);
+  expect(order.amountKopecks).toBe(100);
+  await confirmDeviceOrder(order);
+  expect(await (await request(telegramId)).json()).toMatchObject({
+    billing: { result: { id: order.id, paymentConfirmed: true, fulfillment: 'pending' } },
+  });
+  await database.client.$transaction((tx) => trials.confirm(tx, subscriptionId, expiry,
+    { id: telegramId, subscriptionUrl: 'https://vpn.example.test/main' }, BigInt(telegramId), false, new Date(),
+    { limit: 4, resetRevision: 0 }));
+  expect(await (await request(telegramId)).json()).toMatchObject({
+    billing: { priceKopecks: 200, result: { id: order.id, paymentConfirmed: true, fulfillment: 'issued' } },
+  });
 });

@@ -240,7 +240,9 @@ export class WhiteAccess {
         data: {
           panelUserId: BigInt(account.id), subscriptionUrl: account.subscriptionUrl, expiresAt: active.expiresAt,
           deviceLimit: 0,
-          issuedAt: now, revision: { increment: 1 }, nextAttemptAt: null, attempts: 0,
+          // Keep the confirmation later than an enqueue in the same millisecond.
+          issuedAt: new Date(Math.max(task.nextAttemptAt.getTime() + 1, now.getTime(), Date.now())),
+          revision: { increment: 1 }, nextAttemptAt: null, attempts: 0,
         },
       });
       return true;

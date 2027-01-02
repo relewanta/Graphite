@@ -24,8 +24,8 @@
 | `REMNAWAVE_API_TOKEN` | Токен тестовой панели из **Remnawave Settings → API Tokens** с правами создания, обновления, отключения и поиска пользователя по имени. |
 | `REMNAWAVE_MAIN_SQUAD_UUID` | UUID основного сквада из раздела **Internal Squads** тестовой панели. |
 | `REMNAWAVE_WHITE_SQUAD_UUID` | UUID отдельного белого сквада. Пустое значение выключает белый доступ. |
-| `WHITE_TRAFFIC_PACKAGE_BYTES` | `10737418240` для тестового пакета 10 ГБ. |
-| `WHITE_TRAFFIC_PACKAGE_PRICE_KOPECKS` | `100` для тестовой цены 1 ₽. |
+| `WHITE_TRAFFIC_10_GB_PRICE_KOPECKS`, `WHITE_TRAFFIC_50_GB_PRICE_KOPECKS`, `WHITE_TRAFFIC_100_GB_PRICE_KOPECKS` | Цены трёх пакетов белого трафика в копейках. На тестовом контуре каждая цена — `100`. |
+| `PLAN_PRICE_KOPECKS` | Цена подписки на 30 дней с тремя устройствами. Тестовое значение — `100`. |
 | `DEVICE_PRICE_KOPECKS` | Цена одного дополнительного устройства за 30 дней. Тестовое значение — `100`. |
 | `BILLING_ENABLED` | `true` для покупки пакетов и подписки через тестовую Platega. Остальные настройки Platega описаны в [этапе 3](docs/STAGE3.md). |
 

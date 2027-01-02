@@ -2,15 +2,16 @@ import { useState } from 'react';
 import { MiniappError } from './trial-api';
 import type { useAccessOperations } from './use-access-operations';
 
-export function AccessOperations({ controls, active, rotating }: {
+export function AccessOperations({ controls, active, rotating, online }: {
   controls: ReturnType<typeof useAccessOperations>;
   active: boolean;
   rotating: boolean;
+  online: boolean;
 }) {
   const [confirm, setConfirm] = useState(false);
   const { devices, operation, change } = controls;
   const pending = operation.data?.status === 'pending';
-  const disabled = pending || rotating || change.isPending || operation.isPending;
+  const disabled = !online || pending || rotating || change.isPending || operation.isPending;
   if (!active && !rotating && !pending) return null;
   return (
     <section aria-label="Привязанные устройства и ссылка">
@@ -20,16 +21,17 @@ export function AccessOperations({ controls, active, rotating }: {
         : pending && <p role="status">Отвязываем устройство…</p>}
       {active && !rotating && (
         <>
-          {devices.isPending && <p role="status">Загружаем устройства…</p>}
-          {devices.isError && (
+          {online && devices.isPending && <p role="status">Загружаем устройства…</p>}
+          {online && devices.isError && (
             <>
               <p role="alert">Не удалось загрузить список устройств.</p>
-              <button type="button" onClick={() => void devices.refetch()}>Повторить запрос</button>
+              <button type="button" disabled={!online} onClick={() => void devices.refetch()}>Повторить запрос</button>
             </>
           )}
-          {!devices.isError && devices.data && (
+          {devices.data && (!devices.isError || !online) && (
             <>
               <p>Лимит устройств — {devices.data.limit}.</p>
+              {devices.data.devices.length >= devices.data.limit && <p>Все слоты устройств заняты.</p>}
               {devices.data.devices.length === 0 && <p>Привязанных устройств пока нет.</p>}
               {devices.data.devices.length > 0 && (
                 <>

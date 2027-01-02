@@ -1,4 +1,4 @@
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { onlineManager, QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { createRoot } from 'react-dom/client';
 import { TrialScreen } from './trial-screen';
 import { syncTheme, type TelegramWebApp } from './theme';
@@ -18,6 +18,7 @@ if (!root) {
 const webApp = window.Telegram?.WebApp;
 const initData = webApp?.initData;
 syncTheme(webApp);
+onlineManager.setOnline(navigator.onLine);
 const client = new QueryClient();
 
 createRoot(root).render(

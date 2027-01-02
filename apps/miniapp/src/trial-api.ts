@@ -1,4 +1,4 @@
-import type { AccessStatus, BillingOrder, DeviceStatus, MiniappStatus, WhiteQuota } from '@graphite/shared';
+import type { AccessStatus, BillingOrder, BillingResult, DeviceStatus, MiniappStatus, WhiteQuota } from '@graphite/shared';
 
 const checkFailed = 'Не удалось проверить оплату. Счёт не изменён — попробуйте ещё раз';
 
@@ -73,20 +73,28 @@ function access(body: unknown): AccessStatus {
   throw new MiniappError(502);
 }
 
-function order(body: unknown, check = false): BillingOrder {
-  if (body && typeof body === 'object') {
-    const data: Record<string, unknown> = Object.fromEntries(Object.entries(body));
-    const { id, kind, state, amountKopecks, url, deadline, canCancel, transactionPending } = data;
-    if (
-      (kind === 'SUBSCRIPTION' || kind === 'TRAFFIC_PACKAGE' || kind === 'DEVICE_ADDON' || kind === undefined) &&
+function orderDetails(data: Record<string, unknown>): Pick<BillingOrder, 'id' | 'kind' | 'state' | 'amountKopecks' | 'trafficBytes'> | null {
+  const { id, kind, state, amountKopecks, trafficBytes } = data;
+  if ((kind === 'SUBSCRIPTION' || kind === 'TRAFFIC_PACKAGE' || kind === 'DEVICE_ADDON' || kind === undefined) &&
       typeof id === 'string' && /^[a-f\d-]{36}$/i.test(id) &&
       (state === 'CREATING' || state === 'WAITING' || state === 'CLOSING' || state === 'UNKNOWN' ||
         state === 'CLOSED' || state === 'PAID' || state === 'REVIEW') &&
-      typeof amountKopecks === 'number' && Number.isSafeInteger(amountKopecks) && amountKopecks > 0 &&
+      positiveInteger(amountKopecks) && (trafficBytes === undefined || positiveInteger(trafficBytes))) {
+    return { id, kind: kind ?? 'SUBSCRIPTION', state, amountKopecks, trafficBytes };
+  }
+  return null;
+}
+
+function order(body: unknown, check = false): BillingOrder {
+  if (body && typeof body === 'object') {
+    const data: Record<string, unknown> = Object.fromEntries(Object.entries(body));
+    const details = orderDetails(data);
+    const { url, deadline, canCancel, transactionPending } = data;
+    if (details &&
       (url === null || (typeof url === 'string' && isSafeHttpsUrl(url))) &&
       (deadline === null || (typeof deadline === 'string' && Number.isFinite(Date.parse(deadline)))) &&
       typeof canCancel === 'boolean' && typeof transactionPending === 'boolean'
-    ) return { id, kind: kind ?? 'SUBSCRIPTION', state, amountKopecks, url, deadline, canCancel, transactionPending };
+    ) return { ...details, url, deadline, canCancel, transactionPending };
   }
   throw new MiniappError(502, check);
 }
@@ -95,20 +103,37 @@ function positiveInteger(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value > 0;
 }
 
+function billingResult(body: unknown): BillingResult | null {
+  if (body === undefined || body === null) return null;
+  if (typeof body === 'object') {
+    const data: Record<string, unknown> = Object.fromEntries(Object.entries(body));
+    const details = orderDetails(data);
+    const { paymentConfirmed, fulfillment, expired } = data;
+    if (details && typeof paymentConfirmed === 'boolean' && typeof expired === 'boolean' &&
+        (fulfillment === null || fulfillment === 'pending' || fulfillment === 'issued' || fulfillment === 'review')) {
+      return { ...details, paymentConfirmed, fulfillment, expired };
+    }
+  }
+  throw new MiniappError(502);
+}
+
 function whiteStatus(value: unknown): MiniappStatus['white'] {
   if (value === undefined) return undefined;
   if (value && typeof value === 'object') {
     const data: Record<string, unknown> = Object.fromEntries(Object.entries(value));
-    const { status, revision, package: offer, canBuy } = data;
-    const whitePackage = offer && typeof offer === 'object' && 'bytes' in offer && positiveInteger(offer.bytes) &&
-      'priceKopecks' in offer && positiveInteger(offer.priceKopecks)
-      ? { bytes: offer.bytes, priceKopecks: offer.priceKopecks }
-      : null;
+    const { status, revision, packages, canBuy } = data;
+    const offers = packages === undefined && 'package' in data
+      ? data.package === null ? [] : [data.package]
+      : packages;
     if ((status === 'unissued' || status === 'updating' || status === 'issued') && typeof canBuy === 'boolean' &&
         (revision === undefined || positiveInteger(revision)) &&
-        (offer === null || whitePackage)) {
+        Array.isArray(offers)) {
       return {
-        status, canBuy, package: whitePackage,
+        status, canBuy, packages: (offers as unknown[]).map((offer) => {
+          if (!offer || typeof offer !== 'object' || !('bytes' in offer) || !positiveInteger(offer.bytes) ||
+            !('priceKopecks' in offer) || !positiveInteger(offer.priceKopecks)) throw new MiniappError(502);
+          return { bytes: offer.bytes, priceKopecks: offer.priceKopecks };
+        }),
         ...(positiveInteger(revision) ? { revision } : {}),
       };
     }
@@ -159,6 +184,7 @@ export async function fetchStatus(initData: string): Promise<MiniappStatus> {
         access: access(data.access),
         billing: {
           priceKopecks: billing.priceKopecks, order: billing.order === null ? null : order(billing.order),
+          result: billingResult('result' in billing ? billing.result : null),
           devices: deviceStatus('devices' in billing ? billing.devices : undefined),
         },
         white: whiteStatus('white' in data ? data.white : undefined),
@@ -189,15 +215,16 @@ export function activateTrial(initData: string) {
 
 export async function changeOrder(initData: string, action: OrderAction) {
   if (action.type === 'buy-devices') return order(await request(initData, '/devices/purchase', 'POST', false, { quantity: action.quantity }));
+  if (action.type === 'white-package') return order(await request(initData, '/white-traffic/package', 'POST', false, { bytes: action.bytes }));
   if (action.type === 'reduce-devices') {
     await request(initData, '/devices/reduction', 'POST', false, { limit: action.limit });
     return null;
   }
-  const path = action.type === 'renewal' ? '/renewal' : action.type === 'white-package' ? '/white-traffic/package' : `/orders/${encodeURIComponent(action.id)}/${action.type}`;
+  const path = action.type === 'renewal' ? '/renewal' : `/orders/${encodeURIComponent(action.id)}/${action.type}`;
   return order(await request(initData, path, 'POST', action.type === 'check'), action.type === 'check');
 }
 
-export type OrderAction = { type: 'buy-devices'; quantity: number } | { type: 'reduce-devices'; limit: number | null } | { type: 'renewal' } | { type: 'white-package' } | { type: 'check' | 'cancel' | 'replace'; id: string };
+export type OrderAction = { type: 'buy-devices'; quantity: number } | { type: 'reduce-devices'; limit: number | null } | { type: 'renewal' } | { type: 'white-package'; bytes: number } | { type: 'check' | 'cancel' | 'replace'; id: string };
 
 
 interface AttachedDevice {

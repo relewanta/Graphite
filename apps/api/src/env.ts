@@ -108,10 +108,10 @@ export function readBillingConfig(env: NodeJS.ProcessEnv) {
     throw new Error('PLAN_PRICE_KOPECKS and DEVICE_PRICE_KOPECKS exceed the maximum renewal amount.');
   }
   return {
-    ...(whiteSquadUuid ? { whitePackage: {
-      bytes: positiveInteger(env, 'WHITE_TRAFFIC_PACKAGE_BYTES', Number.MAX_SAFE_INTEGER - 1_073_741_824),
-      priceKopecks: positiveInteger(env, 'WHITE_TRAFFIC_PACKAGE_PRICE_KOPECKS', 2_147_483_647),
-    } } : {}),
+    ...(whiteSquadUuid ? { whitePackages: [10, 50, 100].map((gigabytes) => ({
+      bytes: gigabytes * 1_073_741_824,
+      priceKopecks: positiveInteger(env, `WHITE_TRAFFIC_${gigabytes}_GB_PRICE_KOPECKS`, 2_147_483_647),
+    })) } : {}),
     baseUrl: env.PLATEGA_BASE_URL ? httpsOrigin(env, 'PLATEGA_BASE_URL') : 'https://api.payplatform.cc',
     merchantId: required(env, 'PLATEGA_MERCHANT_ID'),
     secret: required(env, 'PLATEGA_SECRET'),

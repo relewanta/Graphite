@@ -31,8 +31,8 @@ export class MiniappService {
     if (!this.config.whiteEnabled) return { access, billing };
 
     const status = confirmed ? await this.white.status(confirmed.id, now) : { status: 'unissued' as const };
-    const offer = this.billing?.config.whitePackage ?? null;
-    return { access, billing, white: { ...status, package: offer, canBuy: !!(confirmed && offer) } };
+    const packages = this.billing?.config.whitePackages ?? [];
+    return { access, billing, white: { ...status, packages, package: packages[0] ?? null, canBuy: !!confirmed && packages.length > 0 } };
   }
 
   async whiteQuota(telegramId: number) {
@@ -43,10 +43,10 @@ export class MiniappService {
     return { quota: confirmed ? await this.white.quota(confirmed.id, now) : null };
   }
 
-  async buyWhitePackage(telegramId: number) {
-    if (!this.config.whiteEnabled || !this.billing?.config.whitePackage) throw new NotFoundException();
+  async buyWhitePackage(telegramId: number, bytes?: number) {
+    if (!this.config.whiteEnabled || !this.billing?.config.whitePackages?.length) throw new NotFoundException();
     const userId = await this.users.ensureTelegramUser(telegramId);
-    return this.billing.start(userId, telegramId, undefined, 'TRAFFIC_PACKAGE');
+    return this.billing.start(userId, telegramId, undefined, 'TRAFFIC_PACKAGE', undefined, bytes);
   }
 
   async devices(telegramId: number) {
