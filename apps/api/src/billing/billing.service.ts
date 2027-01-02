@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { ConflictException, HttpException, HttpStatus, NotFoundException, ServiceUnavailableException } from '@nestjs/common';
-import type { BillingOrder, BillingResult } from '@graphite/shared';
+import type { BillingOrder, BillingResult, ProfileHistory } from '@graphite/shared';
 import { DatabaseService } from '../database.service.js';
 import type { readBillingConfig } from '../env.js';
 import type { BillingCallback, Order, OrderKind, OrderState, Payment, Prisma } from '../generated/prisma/client.js';
@@ -90,7 +90,7 @@ export class BillingService {
     const updating = remainingMs > 0 && terms.updating;
     return {
       priceKopecks: this.renewalPrice(renewalDevices), order: visible?.canCancel ? visible : null,
-      result: order ? await this.result(order, terms, now) : null,
+      result: order ? await this.result(order, now, this.issuedCheck(terms)) : null,
       devices: {
         limit: terms.limit, renewalDevices, offers,
         nextLimit: terms.nextLimit, canReduce: terms.paidUntil !== null && terms.nextLimit > PLAN_DEVICES,
@@ -101,36 +101,63 @@ export class BillingService {
     };
   }
 
-  private async result(order: StoredOrder, terms: Awaited<ReturnType<TrialsService['deviceTerms']>>, now: Date): Promise<BillingResult> {
+  async history(userId: string): Promise<ProfileHistory['payments']> {
+    const now = new Date();
+    const [orders, terms] = await Promise.all([
+      this.database.client.order.findMany({
+        where: { userId, OR: [{ presentedAt: { not: null } }, { payment: { isNot: null } }, { appliedAt: { not: null } }] },
+        orderBy: { sequence: 'desc' },
+        include: { payment: true },
+      }),
+      this.subscriptions.deviceTerms(userId, now),
+    ]);
+    const issued = this.issuedCheck(terms);
+    return Promise.all(orders.map(async (order) => {
+      const paymentStatus = order.payment?.status;
+      return {
+        ...await this.result(order, now, issued),
+        createdAt: order.createdAt.toISOString(),
+        refund: paymentStatus === 'PARTIALLY_REFUNDED' ? 'partial' as const
+          : paymentStatus === 'CHARGEBACKED' ? 'chargeback' as const : null,
+      };
+    }));
+  }
+
+  private async result(order: StoredOrder, now: Date, issued: (order: StoredOrder) => Promise<boolean>): Promise<BillingResult> {
     const { id, kind, state, amountKopecks, trafficBytes } = describe(order);
     const paymentConfirmed = !!order.appliedAt || order.payment?.status === 'CONFIRMED';
     let fulfillment: BillingResult['fulfillment'] = null;
     if (paymentConfirmed) {
-      fulfillment = !order.appliedAt ? 'review' : await this.isIssued(order, terms) ? 'issued' : 'pending';
+      fulfillment = !order.appliedAt ? 'review' : await issued(order) ? 'issued' : 'pending';
     }
     return { id, kind, state, amountKopecks, trafficBytes, paymentConfirmed, fulfillment,
       expired: order.linkExpiresAt <= (order.hiddenAt ?? now),
     };
   }
 
-  private async isIssued(order: StoredOrder, terms: Awaited<ReturnType<TrialsService['deviceTerms']>>) {
+  private issuedCheck(terms: Awaited<ReturnType<TrialsService['deviceTerms']>>) {
     const { subscriptionId } = terms;
-    if (!subscriptionId || !order.appliedAt) return false;
     const db = this.database.client;
-    if (order.kind === 'TRAFFIC_PACKAGE') {
-      const white = await this.white.fulfillment(subscriptionId, db);
-      return !!white?.issuedAt && white.issuedAt > order.appliedAt;
-    }
-    if (order.kind === 'DEVICE_ADDON' && order.deviceTermEndsAt && order.deviceTermEndsAt > order.appliedAt && terms.updating) {
-      return false;
-    }
-    if (!order.accessExpiresAt) return true;
-    const [main, white] = await Promise.all([
-      this.subscriptions.provisioningTarget(subscriptionId),
-      this.config.whitePackages ? this.white.fulfillment(subscriptionId, db) : null,
-    ]);
-    return !!main.expiresAt && main.expiresAt >= order.accessExpiresAt &&
-      (!white || (!!white.expiresAt && white.expiresAt >= order.accessExpiresAt));
+    let main: ReturnType<TrialsService['provisioningTarget']> | undefined;
+    let white: ReturnType<WhiteAccess['fulfillment']> | undefined;
+
+    return async (order: StoredOrder) => {
+      if (!subscriptionId || !order.appliedAt) return false;
+      if (order.kind === 'TRAFFIC_PACKAGE') {
+        const access = await (white ??= this.white.fulfillment(subscriptionId, db));
+        return !!access?.issuedAt && access.issuedAt > order.appliedAt;
+      }
+      if (order.kind === 'DEVICE_ADDON' && order.deviceTermEndsAt && order.deviceTermEndsAt > order.appliedAt && terms.updating) {
+        return false;
+      }
+      if (!order.accessExpiresAt) return true;
+      const [mainAccess, whiteAccess] = await Promise.all([
+        main ??= this.subscriptions.provisioningTarget(subscriptionId),
+        this.config.whitePackages ? white ??= this.white.fulfillment(subscriptionId, db) : null,
+      ]);
+      return !!mainAccess.expiresAt && mainAccess.expiresAt >= order.accessExpiresAt &&
+        (!whiteAccess || (!!whiteAccess.expiresAt && whiteAccess.expiresAt >= order.accessExpiresAt));
+    };
   }
 
   async start(

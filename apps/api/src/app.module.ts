@@ -24,11 +24,12 @@ import { AccessOperations } from './subscriptions/access-operations.js';
 import { TrialsService } from './subscriptions/trials.service.js';
 import { PublicSubscription, PublicSubscriptionController, SUBSCRIPTION_PANEL } from './subscriptions/public-subscription.js';
 import type { PanelSubscriptionClient } from './panel/subscription-client.js';
+import { ReminderHistory } from './notifications/subscription-reminders.js';
 import { UsersService } from './users/users.service.js';
 
 @Module({
   controllers: [HealthController, MiniappController, PlategaController, AdminLoginController, AdminController, PublicSubscriptionController],
-  providers: [MiniappService, PanelTasks, TrialsService, UsersService, AdminGuard, PublicSubscription],
+  providers: [MiniappService, ReminderHistory, PanelTasks, TrialsService, UsersService, AdminGuard, PublicSubscription],
 })
 class AppModule {}
 

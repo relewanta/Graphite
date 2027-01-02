@@ -1,7 +1,7 @@
 import { Button, Input, Label } from '@graphite/ui';
 import { useId, useState } from 'react';
 
-export function SubscriptionLink({ url }: { url: string }) {
+export function SubscriptionLink({ url, copyLabel = 'Копировать' }: { url: string; copyLabel?: string }) {
   const id = useId();
   const [message, setMessage] = useState('');
 
@@ -19,7 +19,7 @@ export function SubscriptionLink({ url }: { url: string }) {
       <Label htmlFor={id}>Ссылка подписки</Label>
       <Input id={id} type="url" readOnly value={url} className="h-action" />
       <Button type="button" onClick={() => void copy()} className="h-action">
-        Копировать
+        {copyLabel}
       </Button>
       <p className={message ? 'm-0 text-muted-foreground' : 'sr-only'} role="status">{message}</p>
     </div>

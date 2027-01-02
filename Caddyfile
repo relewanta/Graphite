@@ -13,6 +13,16 @@
 }
 
 {$MINIAPP_URL} {
+	handle /open-happ.html {
+		header {
+			Referrer-Policy no-referrer
+			Cache-Control no-store
+			Content-Security-Policy "default-src 'none'; script-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'"
+		}
+		root * /srv
+		file_server
+	}
+
 	handle /api/health {
 		rewrite * /health
 		reverse_proxy api:3000

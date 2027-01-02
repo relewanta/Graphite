@@ -158,7 +158,7 @@ function initData(id: number, timestamp = Math.floor(Date.now() / 1000)): string
 
 async function request(id: number, path = '', timestamp?: number, body?: object) {
   return fetch(`${await app.getUrl()}/api/miniapp${path}`, {
-    method: path && path !== '/white-traffic' ? 'POST' : 'GET',
+    method: path && !['/white-traffic', '/history', '?onboarding=1'].includes(path) ? 'POST' : 'GET',
     headers: { Authorization: `tma ${initData(id, timestamp)}`, ...(body ? { 'Content-Type': 'application/json' } : {}) },
     body: body ? JSON.stringify(body) : undefined,
   });
@@ -729,6 +729,13 @@ it('moves reminders to the confirmed renewal date and sends each threshold once'
   })).toMatchObject([
     { days: 1, state: 'SKIPPED' }, { days: 3, state: 'SENT' }, { days: 1, state: 'SENT' },
   ]);
+  expect(await (await request(telegramId, '/history')).json()).toMatchObject({
+    reminders: [
+      { days: 1, expiresAt: expiresAt.toISOString(), sentAt: expect.any(String) },
+      { days: 3, expiresAt: expiresAt.toISOString(), sentAt: expect.any(String) },
+    ],
+  });
+  expect(await (await request(322, '/history')).json()).toEqual({ payments: [], reminders: [] });
 });
 
 it('retries a rejected reminder, skips blocked recipients, and leaves uncertain delivery claimed after restart', async () => {
@@ -1081,4 +1088,34 @@ it('quotes and charges one ruble near expiry, then waits for device provisioning
   expect(await (await request(telegramId)).json()).toMatchObject({
     billing: { priceKopecks: 200, result: { id: order.id, paymentConfirmed: true, fulfillment: 'issued' } },
   });
+});
+
+it('keeps onboarding and purchase history private to the Telegram account', async () => {
+  const owner = 320;
+  const other = 321;
+  const url = `${await app.getUrl()}/api/miniapp`;
+  expect((await fetch(`${url}/history`)).status).toBe(401);
+  expect((await fetch(`${url}/onboarding/complete`, { method: 'POST' })).status).toBe(401);
+  expect(await (await request(owner, '?onboarding=1')).json()).toMatchObject({ onboardingDone: false });
+  const completed = await Promise.all([request(owner, '/onboarding/complete'), request(owner, '/onboarding/complete')]);
+  for (const response of completed) expect(await response.json()).toEqual({ onboardingDone: true });
+  const freshSession = Math.floor(Date.now() / 1000) - 1;
+  expect(await (await request(owner, '?onboarding=1', freshSession)).json()).toMatchObject({ onboardingDone: true });
+  expect(await (await request(other, '?onboarding=1')).json()).toMatchObject({ onboardingDone: false });
+
+  const order = await start(owner);
+  const history = await request(owner, '/history');
+  expect(history.headers.get('cache-control')).toBe('no-store');
+  const before = await history.json();
+  expect(before).toMatchObject({ payments: [
+    { id: order.id, paymentConfirmed: false, fulfillment: null, amountKopecks: order.amountKopecks },
+  ], reminders: [] });
+  expect(before.payments[0]).not.toHaveProperty('url');
+
+  consume(await linkFor(order), 'CONFIRMED');
+  expect((await billing.operate(order.id, 'recheck')).state).toBe('PAID');
+  expect(await (await request(owner, '/history')).json()).toMatchObject({
+    payments: [{ id: order.id, paymentConfirmed: true, fulfillment: 'pending' }],
+  });
+  expect(await (await request(other, '/history')).json()).toEqual({ payments: [], reminders: [] });
 });

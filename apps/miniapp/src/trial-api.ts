@@ -1,4 +1,4 @@
-import type { AccessStatus, BillingOrder, BillingResult, DeviceStatus, MiniappStatus, WhiteQuota } from '@graphite/shared';
+import type { AccessStatus, BillingOrder, BillingResult, DeviceStatus, MiniappStatus, ProfileHistory, WhiteQuota } from '@graphite/shared';
 
 const checkFailed = 'Не удалось проверить оплату. Счёт не изменён — попробуйте ещё раз';
 
@@ -173,15 +173,18 @@ function deviceStatus(input: unknown): DeviceStatus | undefined {
 }
 
 export async function fetchStatus(initData: string, signal?: AbortSignal): Promise<MiniappStatus> {
-  const data = await request(initData, '', 'GET', false, undefined, signal);
+  const data = await request(initData, '?onboarding=1', 'GET', false, undefined, signal);
   if (data && typeof data === 'object' && 'access' in data && 'billing' in data) {
     const billing = data.billing;
+    const onboarding = 'onboardingDone' in data && typeof data.onboardingDone === 'boolean'
+      ? { onboardingDone: data.onboardingDone } : {};
     if (billing === null) {
-      return { access: access(data.access), billing, white: whiteStatus('white' in data ? data.white : undefined) };
+      return { ...onboarding, access: access(data.access), billing, white: whiteStatus('white' in data ? data.white : undefined) };
     }
     if (billing && typeof billing === 'object' && 'priceKopecks' in billing &&
         positiveInteger(billing.priceKopecks) && 'order' in billing) {
       return {
+        ...onboarding,
         access: access(data.access),
         billing: {
           priceKopecks: billing.priceKopecks, order: billing.order === null ? null : order(billing.order),
@@ -194,6 +197,38 @@ export async function fetchStatus(initData: string, signal?: AbortSignal): Promi
     throw new MiniappError(502);
   }
   return { access: access(data), billing: null };
+}
+
+export async function completeOnboarding(initData: string) {
+  const data = await request(initData, '/onboarding/complete', 'POST');
+  if (!data || typeof data !== 'object' || !('onboardingDone' in data) || data.onboardingDone !== true) {
+    throw new MiniappError(502);
+  }
+}
+
+function timestamp(value: unknown): value is string {
+  return typeof value === 'string' && Number.isFinite(Date.parse(value));
+}
+
+export async function fetchHistory(initData: string, signal?: AbortSignal): Promise<ProfileHistory> {
+  const data = await request(initData, '/history', 'GET', false, undefined, signal);
+  if (!data || typeof data !== 'object' || !('payments' in data) || !Array.isArray(data.payments) ||
+      !('reminders' in data) || !Array.isArray(data.reminders)) throw new MiniappError(502);
+  const payments = (data.payments as unknown[]).map<ProfileHistory['payments'][number]>((entry) => {
+    const result = billingResult(entry);
+    if (!result || !entry || typeof entry !== 'object' || !('createdAt' in entry) || !timestamp(entry.createdAt) ||
+        !('refund' in entry) || (entry.refund !== null && entry.refund !== 'partial' && entry.refund !== 'chargeback')) {
+      throw new MiniappError(502);
+    }
+    return { ...result, createdAt: entry.createdAt, refund: entry.refund };
+  });
+  const reminders = (data.reminders as unknown[]).map((entry) => {
+    if (!entry || typeof entry !== 'object' || !('days' in entry) || !positiveInteger(entry.days) ||
+        !('expiresAt' in entry) || !timestamp(entry.expiresAt) ||
+        !('sentAt' in entry) || (entry.sentAt !== null && !timestamp(entry.sentAt))) throw new MiniappError(502);
+    return { days: entry.days, expiresAt: entry.expiresAt, sentAt: entry.sentAt };
+  });
+  return { payments, reminders };
 }
 
 export async function fetchWhiteQuota(initData: string, signal?: AbortSignal): Promise<WhiteQuota | null> {

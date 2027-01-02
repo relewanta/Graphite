@@ -49,7 +49,13 @@ export interface DeviceStatus {
   updating: boolean;
 }
 
+export interface ProfileHistory {
+  payments: (BillingResult & { createdAt: string; refund: 'partial' | 'chargeback' | null })[];
+  reminders: { days: number; expiresAt: string; sentAt: string | null }[];
+}
+
 export interface MiniappStatus {
+  onboardingDone?: boolean;
   access: AccessStatus;
   white?: WhiteStatus & { packages: { bytes: number; priceKopecks: number }[]; canBuy: boolean };
   billing: { priceKopecks: number; order: BillingOrder | null; result: BillingResult | null; devices?: DeviceStatus } | null;

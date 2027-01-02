@@ -37,6 +37,7 @@ model AuthIdentity {
   usernameSeenAt DateTime? @map("username_seen_at") @db.Timestamptz(3)
   blockedAt DateTime? @map("blocked_at") @db.Timestamptz(3)
   chatStatusAt DateTime? @map("chat_status_at") @db.Timestamptz(3)
+  onboardingDone Boolean @default(false) @map("onboarding_done")
   userId     String @map("user_id") @db.Uuid
   user       User   @relation(fields: [userId], references: [id])
 
@@ -164,6 +165,7 @@ model SubscriptionReminder {
   telegramId     BigInt        @map("telegram_id")
   state          ReminderState @default(PENDING)
   nextAttemptAt  DateTime      @map("next_attempt_at") @db.Timestamptz(3)
+  sentAt         DateTime?     @map("sent_at") @db.Timestamptz(3)
 
   @@id([subscriptionId, expiresAt, days])
   @@index([state, nextAttemptAt])

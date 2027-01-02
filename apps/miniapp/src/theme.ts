@@ -3,6 +3,8 @@ type TelegramEvent = 'themeChanged' | 'activated' | 'deactivated';
 
 export interface TelegramWebApp {
   initData: string;
+  platform?: string;
+  openLink?(url: string): void;
   ready(): void;
   colorScheme?: ColorScheme;
   isActive?: boolean;

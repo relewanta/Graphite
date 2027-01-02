@@ -1,4 +1,4 @@
-import { BadRequestException, Body, Controller, Get, Header, HttpCode, Param, ParseUUIDPipe, Post, Req, Res, UseGuards } from '@nestjs/common';
+import { BadRequestException, Body, Controller, Get, Header, HttpCode, Param, ParseUUIDPipe, Post, Query, Req, Res, UseGuards } from '@nestjs/common';
 import { MiniappService } from './miniapp.service.js';
 import { TelegramGuard } from './telegram.guard.js';
 import type { MiniappRequest } from './telegram.guard.js';
@@ -9,9 +9,22 @@ export class MiniappController {
   constructor(private readonly miniapp: MiniappService) {}
 
   @Get()
-  status(@Req() request: MiniappRequest, @Res({ passthrough: true }) response: { setHeader(name: string, value: string): void }) {
+  status(@Req() request: MiniappRequest, @Query('onboarding') onboarding: unknown, @Res({ passthrough: true }) response: { setHeader(name: string, value: string): void }) {
     response.setHeader('Cache-Control', 'no-store');
-    return this.miniapp.status(request.telegramId, request.telegramProfile);
+    return onboarding === '1'
+      ? this.miniapp.statusWithOnboarding(request.telegramId, request.telegramProfile)
+      : this.miniapp.status(request.telegramId, request.telegramProfile);
+  }
+
+  @Post('onboarding/complete')
+  @HttpCode(200)
+  completeOnboarding(@Req() request: MiniappRequest) {
+    return this.miniapp.completeOnboarding(request.telegramId);
+  }
+
+  @Get('history')
+  history(@Req() request: MiniappRequest) {
+    return this.miniapp.history(request.telegramId);
   }
 
   @Get('white-traffic')

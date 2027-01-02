@@ -68,6 +68,22 @@ export class UsersService {
     return tx.authIdentity.findFirst({ where: { userId, provider: 'telegram' }, select: { externalId: true, username: true } });
   }
 
+  async onboardingDone(telegramId: number) {
+    const identity = await this.database.client.authIdentity.findUnique({
+      where: { provider_externalId: { provider: 'telegram', externalId: String(telegramId) } },
+      select: { onboardingDone: true },
+    });
+    return identity?.onboardingDone ?? false;
+  }
+
+  async completeOnboarding(telegramId: number) {
+    await this.ensureTelegramUser(telegramId);
+    await this.database.client.authIdentity.updateMany({
+      where: { provider: 'telegram', externalId: String(telegramId), onboardingDone: false },
+      data: { onboardingDone: true },
+    });
+  }
+
   async findByTelegramId(telegramId: number): Promise<string | undefined> {
     const identity = await this.database.client.authIdentity.findUnique({
       where: { provider_externalId: { provider: 'telegram', externalId: String(telegramId) } },

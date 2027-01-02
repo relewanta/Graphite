@@ -26,7 +26,6 @@ const client = new QueryClient({ defaultOptions: { queries: {
 createRoot(root).render(
   <QueryClientProvider client={client}>
     <main className="miniapp-shell mx-auto max-w-page">
-      <h1 className="m-0 mb-4 text-2xl font-bold tracking-tight">Подписка Graphite</h1>
       {initData ? <TrialScreen initData={initData} /> : <p>Откройте Graphite через кнопку бота в Telegram.</p>}
     </main>
   </QueryClientProvider>,

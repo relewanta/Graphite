@@ -1,5 +1,6 @@
 import { Inject, Injectable, NotFoundException } from '@nestjs/common';
 import { BILLING, BillingService } from '../billing/billing.service.js';
+import { ReminderHistory } from '../notifications/subscription-reminders.js';
 import { WhiteAccess } from '../panel/white-access.js';
 import { AccessOperations } from '../subscriptions/access-operations.js';
 import { TrialsService } from '../subscriptions/trials.service.js';
@@ -11,6 +12,7 @@ import type { MiniappConfig } from './miniapp-config.js';
 export class MiniappService {
   constructor(
     private readonly users: UsersService,
+    private readonly reminders: ReminderHistory,
     private readonly trials: TrialsService,
     private readonly white: WhiteAccess,
     private readonly accessOperations: AccessOperations,
@@ -33,6 +35,28 @@ export class MiniappService {
     const status = confirmed ? await this.white.status(confirmed.id, now) : { status: 'unissued' as const };
     const packages = this.billing?.config.whitePackages ?? [];
     return { access, billing, white: { ...status, packages, package: packages[0] ?? null, canBuy: !!confirmed && packages.length > 0 } };
+  }
+
+  async statusWithOnboarding(telegramId: number, profile: { username: string | null; observedAt: Date }) {
+    const [status, onboardingDone] = await Promise.all([
+      this.status(telegramId, profile), this.users.onboardingDone(telegramId),
+    ]);
+    return 'access' in status ? { ...status, onboardingDone } : { access: status, billing: null, onboardingDone };
+  }
+
+  async completeOnboarding(telegramId: number) {
+    await this.users.completeOnboarding(telegramId);
+    return { onboardingDone: true };
+  }
+
+  async history(telegramId: number) {
+    const userId = await this.users.findByTelegramId(telegramId);
+    if (!userId) return { payments: [], reminders: [] };
+    const [payments, reminders] = await Promise.all([
+      this.billing?.history(userId) ?? [],
+      this.reminders.sentTo(userId, telegramId),
+    ]);
+    return { payments, reminders };
   }
 
   async whiteQuota(telegramId: number) {

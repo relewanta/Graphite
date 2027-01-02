@@ -1,3 +1,4 @@
+import { Injectable } from '@nestjs/common';
 import { GrammyError } from 'grammy';
 import type { Api } from 'grammy';
 import { DatabaseService } from '../database.service.js';
@@ -21,6 +22,19 @@ export async function scheduleReminders(
     })),
     skipDuplicates: true,
   });
+}
+
+@Injectable()
+export class ReminderHistory {
+  constructor(private readonly database: DatabaseService) {}
+
+  sentTo(userId: string, telegramId: number) {
+    return this.database.client.subscriptionReminder.findMany({
+      where: { subscription: { userId }, telegramId: BigInt(telegramId), state: 'SENT' },
+      orderBy: [{ expiresAt: 'desc' }, { days: 'asc' }],
+      select: { days: true, expiresAt: true, sentAt: true },
+    });
+  }
 }
 
 export class SubscriptionReminders {
@@ -81,6 +95,7 @@ export class SubscriptionReminders {
         await this.telegram.sendMessage(String(telegramId), text, {
           reply_markup: { inline_keyboard: [[{ text: 'Открыть Graphite', web_app: { url: this.miniappUrl } }]] },
         });
+        data.sentAt = new Date();
       } catch (error) {
         if (error instanceof GrammyError && error.error_code === 403) {
           data = { state: 'BLOCKED' };

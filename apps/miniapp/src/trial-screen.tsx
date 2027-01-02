@@ -1,22 +1,18 @@
-import { useState } from 'react';
-import type { BillingOrder, BillingResult } from '@graphite/shared';
+import { lazy, Suspense, useEffect, useRef, useState } from 'react';
+import { useMutation, useQueryClient } from '@tanstack/react-query';
+import type { BillingResult, MiniappStatus } from '@graphite/shared';
 import { useTrial } from './use-trial';
-import { MiniappError } from './trial-api';
+import { completeOnboarding, MiniappError } from './trial-api';
 import { MainAccess } from './main-access';
 import { AccessOperations } from './access-operations';
+import { miniappKeys } from './miniapp-refresh';
+import { savedSetup } from './setup-state';
 
-const priceFormat = new Intl.NumberFormat('ru', { style: 'currency', currency: 'RUB' });
-const dateFormat = new Intl.DateTimeFormat('ru', { dateStyle: 'medium', timeStyle: 'short' });
+const Onboarding = lazy(() => import('./onboarding').then(({ Onboarding }) => ({ default: Onboarding })));
+const SetupWizard = lazy(() => import('./setup-wizard'));
+const Profile = lazy(() => import('./profile'));
 
-const gigabytes = 1_073_741_824;
-const trafficFormat = new Intl.NumberFormat('ru', { maximumFractionDigits: 2 });
-
-function purchaseName({ kind, trafficBytes }: Pick<BillingOrder, 'kind' | 'trafficBytes'>) {
-  if (kind === 'TRAFFIC_PACKAGE') {
-    return trafficBytes ? `${trafficFormat.format(trafficBytes / gigabytes)} ГБ для белых списков` : 'Пакет трафика для белых списков';
-  }
-  return kind === 'DEVICE_ADDON' ? 'Дополнительные устройства' : 'Подписка';
-}
+import { dateFormat, gigabytes, priceFormat, purchaseName, trafficFormat } from './billing-display';
 
 function OrderResult({ result }: { result: BillingResult }) {
   return (
@@ -36,7 +32,35 @@ function OrderResult({ result }: { result: BillingResult }) {
 
 export function TrialScreen({ initData }: { initData: string }) {
   const { trial, activation, controls, active, expired, online, remaining, refresh, quota } = useTrial(initData);
+  const client = useQueryClient();
+  const [page, setPage] = useState<'home' | 'profile' | 'stories' | 'setup'>(() => savedSetup() ? 'setup' : 'home');
+  const [onboardingClosed, setOnboardingClosed] = useState(false);
+  const paymentSection = useRef<HTMLElement>(null);
+  const [showPayment, setShowPayment] = useState(false);
   const [quantity, setQuantity] = useState(1);
+
+  function openPayment() {
+    setShowPayment(true);
+    setPage('home');
+  }
+
+  useEffect(() => {
+    if (!showPayment || page !== 'home' || !paymentSection.current) return;
+    paymentSection.current.focus();
+    paymentSection.current.scrollIntoView();
+    setShowPayment(false);
+  }, [page, showPayment]);
+
+  const onboarding = useMutation<void, Error, boolean>({
+    mutationFn: () => completeOnboarding(initData),
+    onSuccess: async (_data, buy) => {
+      const queryKey = miniappKeys(initData).status;
+      await client.cancelQueries({ queryKey });
+      client.setQueryData<MiniappStatus>(queryKey, (data) => data && { ...data, onboardingDone: true });
+      setOnboardingClosed(true);
+      if (buy) openPayment();
+    },
+  });
   const busy = !online || activation.isPending;
   const error = activation.error ?? (trial.data ? null : trial.error);
   const state = trial.data?.access;
@@ -56,8 +80,37 @@ export function TrialScreen({ initData }: { initData: string }) {
     return <p role="status">Загружаем данные…</p>;
   }
 
+  const firstStories = trial.data?.onboardingDone === false && !onboardingClosed;
+  if (firstStories || page !== 'home') {
+    return (
+      <Suspense fallback={<p role="status">Загружаем экран…</p>}>
+        {(firstStories || page === 'stories') && <Onboarding
+          pending={onboarding.isPending}
+          error={onboarding.error instanceof Error ? onboarding.error.message : null}
+          canBuy={!!billing}
+          onClose={(buy) => {
+            if (firstStories) onboarding.mutate(buy);
+            else if (buy) openPayment();
+            else setPage('profile');
+          }} />}
+        {!firstStories && page === 'setup' && <SetupWizard
+          subscription={!rotating && active && state?.status === 'issued' ? state.subscriptionUrl : null}
+          canBuy={!!billing && !rotating && (state?.status === 'available' || state?.status === 'expired' ||
+            state?.status === 'failed' || (state?.status === 'issued' && !active))}
+          onBuy={openPayment} onExit={() => setPage('home')} />}
+        {!firstStories && page === 'profile' && <Profile
+          initData={initData} onStories={() => setPage('stories')} onClose={() => setPage('home')} />}
+      </Suspense>
+    );
+  }
+
   return (
     <>
+      <h1 className="m-0 mb-4 text-2xl font-bold tracking-tight">Подписка Graphite</h1>
+      <nav aria-label="Разделы Graphite">
+        <button type="button" onClick={() => setPage('setup')}>Настроить VPN</button>
+        <button type="button" onClick={() => setPage('profile')}>Профиль</button>
+      </nav>
       {!online && <p role="status">Нет сети. Показаны последние загруженные данные.</p>}
       {online && error && <p role="alert">{error instanceof MiniappError ? error.message : "Не удалось обновить данные. Попробуйте ещё раз."}</p>}
       {!state && <button type="button" disabled={!online} onClick={() => void refresh()}>Повторить запрос</button>}
@@ -131,7 +184,7 @@ export function TrialScreen({ initData }: { initData: string }) {
         </section>
       )}
       {billing && (
-        <section aria-label="Оплата">
+        <section tabIndex={-1} ref={paymentSection} aria-label="Оплата">
           <p>30 дней, лимит устройств — {devices?.renewalDevices ?? 3}, безлимитный трафик. {priceFormat.format(billing.priceKopecks / 100)}</p>
           {!order && (
             <button type="button" disabled={busy} onClick={() => activation.mutate({ type: 'renewal' })}>
