@@ -9,6 +9,10 @@ type Telegram = Pick<Api, 'sendMessage' | 'sendPhoto' | 'sendVideo'>;
 type Task = { type: 'notice' | 'test' | 'delivery'; id: string; chatId: string };
 const allowedState = 'PENDING';
 
+export function queueAdminNotification(tx: Prisma.TransactionClient, text: string) {
+  return tx.adminNotification.create({ data: { text } });
+}
+
 export class AdminTelegramWorker {
   constructor(
     private readonly db: DatabaseService, private readonly users: UsersService,

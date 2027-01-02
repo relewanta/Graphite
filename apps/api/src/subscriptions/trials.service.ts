@@ -1,5 +1,7 @@
 import { ConflictException, Injectable } from '@nestjs/common';
+import { randomBytes } from 'node:crypto';
 import type { AccessStatus, TrialStatus } from '@graphite/shared';
+import { PLAN_DEVICES } from '../billing/billing-values.js';
 import { DatabaseService } from '../database.service.js';
 import type { Prisma } from '../generated/prisma/client.js';
 import type { Subscription } from '../generated/prisma/client.js';
@@ -8,6 +10,7 @@ import { scheduleReminders } from '../notifications/subscription-reminders.js';
 import { WhiteAccess } from '../panel/white-access.js';
 import { PanelTasks } from '../panel/panel-tasks.js';
 import type { PanelAccount } from '../panel/remnawave.js';
+import { TRIAL_DEVICE_LIMIT } from '../panel/remnawave.js';
 
 export function paidExpiry(now: Date, previous: Date | null, days: number): Date {
   return new Date(Math.max(now.getTime(), previous?.getTime() ?? 0) + days * 86_400_000);
@@ -19,6 +22,7 @@ export function accessGrantExpiry(now: Date, confirmed: Date | null, paid: Date 
 }
 
 export const gigabytesToBytes = (gigabytes: number) => BigInt(gigabytes) * 1_073_741_824n;
+export const subscriptionPath = '/api/vpn/sub/';
 
 @Injectable()
 export class TrialsService {
@@ -28,31 +32,41 @@ export class TrialsService {
     this.white = new WhiteAccess(database);
   }
 
-  async status(userId: string | undefined, now = new Date()): Promise<TrialStatus> {
+  async status(userId: string | undefined, origin: string, now = new Date()): Promise<TrialStatus> {
     const trial = userId
       ? await this.database.client.subscription.findUnique({ where: { userId } })
       : null;
-    return this.describe(trial, now);
+    return this.describe(trial, origin, now);
   }
 
-  async reserve(userId: string, telegramId: number, mainSquadUuid: string): Promise<TrialStatus> {
+  async reserve(userId: string, telegramId: number, mainSquadUuid: string, origin: string): Promise<TrialStatus> {
     await this.database.client.$transaction(async (tx) => {
       await lockUser(tx, userId);
       if (await tx.subscription.findUnique({ where: { userId } })) return;
-      const subscription = await tx.subscription.create({ data: { userId } });
+      const subscription = await tx.subscription.create({ data: { userId, deviceLimit: TRIAL_DEVICE_LIMIT } });
       await this.tasks.enqueue(tx, subscription.id, telegramId, mainSquadUuid);
     });
-    return this.status(userId);
+    return this.status(userId, origin);
   }
 
-  async access(userId: string | undefined, now = new Date()): Promise<AccessStatus> {
+  async access(userId: string | undefined, origin: string, now = new Date()): Promise<AccessStatus> {
     const subscription = userId
       ? await this.database.client.subscription.findUnique({ where: { userId } })
       : null;
-    if ((subscription?.paidUntil || subscription?.manualUntil) && subscription.state === 'PENDING') {
+    const status = this.describe(subscription, origin, now);
+    if ((subscription?.paidUntil || subscription?.manualUntil) && subscription.state === 'PENDING' && status.status !== 'issued') {
       return { status: 'updating' };
     }
-    return { ...this.describe(subscription, now), ...(subscription?.paidUntil ? { paid: true } : {}) };
+    return { ...status, ...(subscription?.paidUntil && subscription.confirmedDeviceLimit >= PLAN_DEVICES ? { paid: true } : {}) };
+  }
+
+  async subscriptionSource(token: string, now: Date) {
+    const row = await this.database.client.subscription.findUnique({
+      where: { publicToken: token },
+      select: { id: true, expiresAt: true, subscriptionUrl: true, confirmedDeviceLimit: true, confirmedResetRevision: true },
+    });
+    if (!row?.subscriptionUrl || !row.expiresAt || row.expiresAt <= now) return null;
+    return { ...row, subscriptionUrl: row.subscriptionUrl, expiresAt: row.expiresAt };
   }
 
   confirmedAccess(userId: string, now: Date, tx: Prisma.TransactionClient = this.database.client) {
@@ -73,8 +87,11 @@ export class TrialsService {
     return tx.subscription.findUnique({ where: { userId }, select: { id: true } });
   }
 
-  async issuedSubscriptionId(tx: Prisma.TransactionClient, userId: string) {
-    return (await tx.subscription.findFirst({ where: { userId, panelUserId: { not: null } }, select: { id: true } }))?.id;
+  async activePaidSubscriptionId(tx: Prisma.TransactionClient, userId: string, now: Date) {
+    return (await tx.subscription.findFirst({
+      where: { userId, panelUserId: { not: null }, paidUntil: { gt: now }, expiresAt: { gt: now },
+        confirmedDeviceLimit: { gte: PLAN_DEVICES } }, select: { id: true },
+    }))?.id;
   }
 
   provisioningTarget(subscriptionId: string, tx: Prisma.TransactionClient = this.database.client) {
@@ -213,7 +230,8 @@ export class TrialsService {
     const subscription = await tx.subscription.upsert({
       where: { userId },
       create: { userId, paidUntil },
-      update: { paidUntil, state: 'PENDING' },
+      update: { paidUntil, state: 'PENDING', ...(existing && !existing.paidUntil && existing.deviceLimit < PLAN_DEVICES
+        ? { deviceLimit: PLAN_DEVICES } : {}) },
     });
     await this.tasks.enqueuePaid(tx, subscription.id, telegramId, mainSquadUuid, paidUntil, now);
     return paidUntil;
@@ -227,8 +245,11 @@ export class TrialsService {
     telegramId: bigint,
     trial: boolean,
     now: Date,
-    devices?: { limit: number; resetRevision: number },
+    devices = { limit: trial ? TRIAL_DEVICE_LIMIT : PLAN_DEVICES, resetRevision: 0 },
   ): Promise<void> {
+    await tx.subscription.updateMany({
+      where: { id: subscriptionId, publicToken: null }, data: { publicToken: randomBytes(32).toString('base64url') },
+    });
     await tx.subscription.update({
       where: { id: subscriptionId },
       data: {
@@ -236,7 +257,8 @@ export class TrialsService {
         expiresAt,
         panelUserId: BigInt(account.id),
         subscriptionUrl: account.subscriptionUrl,
-        ...(devices ? { confirmedDeviceLimit: devices.limit, confirmedResetRevision: devices.resetRevision } : {}),
+        confirmedDeviceLimit: devices.limit,
+        confirmedResetRevision: devices.resetRevision,
       },
     });
     await this.white.confirmSubscription(tx, subscriptionId, telegramId, trial, now);
@@ -247,22 +269,20 @@ export class TrialsService {
     await tx.subscription.update({ where: { id: subscriptionId }, data: { state: 'FAILED' } });
   }
 
-  private describe(trial: Subscription | null, now: Date): TrialStatus {
+  private describe(trial: Subscription | null, origin: string, now: Date): TrialStatus {
     if (!trial) {
       return { status: 'available' };
     }
     if (trial.state === 'FAILED') {
       return { status: 'failed' };
     }
-    if (trial.state === 'PENDING') {
+    if (trial.state === 'PENDING' && (!trial.expiresAt || !trial.publicToken || trial.expiresAt <= now)) {
       return { status: 'pending' };
     }
-    if (!trial.expiresAt || !trial.subscriptionUrl) {
-      throw new Error('Issued trial is missing its expiration or subscription URL.');
-    }
+    if (!trial.expiresAt || !trial.publicToken) return { status: 'pending' };
     const expiresAt = trial.expiresAt.toISOString();
     return trial.expiresAt <= now
       ? { status: 'expired', expiresAt }
-      : { status: 'issued', expiresAt, subscriptionUrl: trial.subscriptionUrl };
+      : { status: 'issued', expiresAt, subscriptionUrl: `${origin}${subscriptionPath}${trial.publicToken}` };
   }
 }

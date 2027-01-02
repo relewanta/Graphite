@@ -9,7 +9,8 @@ export class MiniappController {
   constructor(private readonly miniapp: MiniappService) {}
 
   @Get()
-  status(@Req() request: MiniappRequest) {
+  status(@Req() request: MiniappRequest, @Res({ passthrough: true }) response: { setHeader(name: string, value: string): void }) {
+    response.setHeader('Cache-Control', 'no-store');
     return this.miniapp.status(request.telegramId, request.telegramProfile);
   }
 

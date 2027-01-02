@@ -49,7 +49,7 @@ export function MainAccess({ access, busy, onActivate }: {
                   <span>{expiryTime.format(activeUntil)}</span>
                 </time>
               </div>
-              <SubscriptionLink key={access.subscriptionUrl} url={access.subscriptionUrl} primary />
+              <SubscriptionLink key={access.subscriptionUrl} url={access.subscriptionUrl} />
             </>
           )}
           {(access.status === 'expired' || (access.status === 'issued' && !active)) &&

@@ -21,11 +21,13 @@ import type { WhitePanel } from './panel/remnawave.js';
 import { WhiteAccess } from './panel/white-access.js';
 import { PanelTasks } from './panel/panel-tasks.js';
 import { TrialsService } from './subscriptions/trials.service.js';
+import { PublicSubscription, PublicSubscriptionController, SUBSCRIPTION_PANEL } from './subscriptions/public-subscription.js';
+import type { PanelSubscriptionClient } from './panel/subscription-client.js';
 import { UsersService } from './users/users.service.js';
 
 @Module({
-  controllers: [HealthController, MiniappController, PlategaController, AdminLoginController, AdminController],
-  providers: [MiniappService, PanelTasks, TrialsService, UsersService, AdminGuard],
+  controllers: [HealthController, MiniappController, PlategaController, AdminLoginController, AdminController, PublicSubscriptionController],
+  providers: [MiniappService, PanelTasks, TrialsService, UsersService, AdminGuard, PublicSubscription],
 })
 class AppModule {}
 
@@ -36,6 +38,7 @@ export function createApp(
   provider?: Platega,
   whitePanel?: { panel: WhitePanel; squadUuid: string },
   adminConfig: AdminConfig | null = null,
+  subscriptionPanel: Pick<PanelSubscriptionClient, 'fetchProfile'> | null = null,
 ) {
   return NestFactory.create(
     {
@@ -55,6 +58,7 @@ export function createApp(
             new AdminOperations(database, users, trials, white, billing, new BillingOperatorViews(database, trials, white), !!miniappConfig.whiteEnabled),
         },
         { provide: MINIAPP_CONFIG, useValue: miniappConfig },
+        { provide: SUBSCRIPTION_PANEL, useValue: subscriptionPanel },
         {
           provide: WhiteAccess,
           inject: [DatabaseService],

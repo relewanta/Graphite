@@ -2,7 +2,7 @@ import { Logger } from '@nestjs/common';
 import { DatabaseService } from '../database.service.js';
 import type { Prisma } from '../generated/prisma/client.js';
 import { PanelTasks } from '../panel/panel-tasks.js';
-import { PanelError } from '../panel/remnawave.js';
+import { PanelError, TRIAL_DEVICE_LIMIT } from '../panel/remnawave.js';
 import type { PanelAccount, TrialPanel } from '../panel/remnawave.js';
 import { lockUser } from '../users/users.service.js';
 import { TrialsService } from './trials.service.js';
@@ -76,7 +76,7 @@ export class TrialWorker {
       if (await this.tasks.finish(tx, task, outcome)) {
         if (account) {
           await this.trials.confirm(tx, task.subscriptionId, task.expiresAt, account, task.telegramId, !paid, now, {
-            limit: deviceLimit, resetRevision: deviceResetRevision,
+            limit: paid || manualUntil !== null ? deviceLimit : TRIAL_DEVICE_LIMIT, resetRevision: deviceResetRevision,
           });
         } else if (outcome === 'FAILED') {
           await this.trials.fail(tx, task.subscriptionId);

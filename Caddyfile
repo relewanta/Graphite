@@ -1,3 +1,17 @@
+{
+	log default {
+		format filter {
+			wrap json
+			fields {
+				request>uri delete
+				request>headers>Referer delete
+				request>headers>X-Hwid delete
+				resp_headers>Profile-Web-Page-Url delete
+			}
+		}
+	}
+}
+
 {$MINIAPP_URL} {
 	handle /api/health {
 		rewrite * /health
@@ -5,6 +19,10 @@
 	}
 
 	handle /api/admin/* {
+		respond 404
+	}
+
+	handle /api/vpn/* {
 		respond 404
 	}
 
@@ -16,6 +34,18 @@
 		root * /srv
 		try_files {path} /index.html
 		file_server
+	}
+}
+
+{$SUBSCRIPTION_URL:https://subs.localhost} {
+	log_skip
+	handle /api/vpn/sub/* {
+		reverse_proxy api:3000 {
+			header_up X-Graphite-Client-IP {remote_host}
+		}
+	}
+	handle {
+		respond 404
 	}
 }
 

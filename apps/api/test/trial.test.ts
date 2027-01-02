@@ -16,6 +16,7 @@ const { TrialWorker }: typeof import('../src/subscriptions/trial-worker.js') = a
 const botToken = 'test-bot-token';
 const mainSquadUuid = '56e53ade-2182-46cf-a3af-5b1887d7e276';
 const subscriptionUrl = 'https://vpn.example.test/sub/test';
+const subscriptionOrigin = 'https://subs.example.test';
 const schema = `graphite_test_${randomUUID().replaceAll('-', '')}`;
 let app: Awaited<ReturnType<typeof createApp>>;
 let database: InstanceType<typeof DatabaseService>;
@@ -39,7 +40,7 @@ beforeAll(async () => {
   const tasks = new PanelTasks(database);
   const trials = new TrialsService(database, tasks);
   worker = new TrialWorker(database, tasks, trials, { findTrial, createTrial });
-  app = await createApp(url.toString(), { botToken, mainSquadUuid });
+  app = await createApp(url.toString(), { botToken, mainSquadUuid, subscriptionOrigin });
   await app.listen(0, '127.0.0.1');
 }, 30_000);
 
@@ -101,11 +102,14 @@ it('reserves one trial, reconciles a lost response and returns the key only to i
   const issued = await request(owner);
   expect(issued.headers.get('cache-control')).toBe('no-store');
   const status: TrialStatus = await issued.json();
+  const saved = await database.client.subscription.findFirstOrThrow();
+  expect(saved).toMatchObject({ deviceLimit: 1, confirmedDeviceLimit: 1, subscriptionUrl });
   expect(status).toEqual({
     status: 'issued',
     expiresAt: new Date(started.getTime() + 72 * 3_600_000).toISOString(),
-    subscriptionUrl,
+    subscriptionUrl: `${subscriptionOrigin}/api/vpn/sub/${saved.publicToken}`,
   });
+  expect(saved.publicToken).toMatch(/^[\w-]{43}$/);
   expect(await (await request(initData(43))).json()).toEqual({ status: 'available' });
 
   await database.client.subscription.updateMany({ data: { expiresAt: new Date(0) } });

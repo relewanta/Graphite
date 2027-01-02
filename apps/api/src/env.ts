@@ -73,6 +73,17 @@ export function readRemnawaveConfig(env: NodeJS.ProcessEnv) {
   };
 }
 
+export function readSubscriptionConfig(env: NodeJS.ProcessEnv) {
+  const origin = httpsOrigin(env, 'SUBSCRIPTION_URL');
+  if ([readMiniappUrl(env), env.ADMIN_URL?.trim(), env.REMNAWAVE_BASE_URL?.trim()]
+    .some((value) => value && URL.parse(value)?.hostname === new URL(origin).hostname)) {
+    throw new Error('SUBSCRIPTION_URL must use a separate hostname.');
+  }
+  const gate = required(env, 'REMNAWAVE_SUBSCRIPTION_GATE');
+  if (!/^[\da-f]{64}$/.test(gate)) throw new Error('REMNAWAVE_SUBSCRIPTION_GATE must be 64 lowercase hexadecimal characters.');
+  return { origin, gate, operatorId: readOperatorTelegramId(env) };
+}
+
 function positiveInteger(env: NodeJS.ProcessEnv, name: string, maximum = Number.MAX_SAFE_INTEGER): number {
   const value = required(env, name);
   const number = Number(value);

@@ -1,5 +1,6 @@
 import { Logger } from '@nestjs/common';
 import type { WhiteQuota, WhiteStatus } from '@graphite/shared';
+import { queueAdminNotification } from '../admin/telegram-worker.js';
 import { DatabaseService } from '../database.service.js';
 import type { Prisma } from '../generated/prisma/client.js';
 import type { TrialsService } from '../subscriptions/trials.service.js';
@@ -112,9 +113,44 @@ export class WhiteAccess {
     return {
       status: row.nextAttemptAt ? 'updating' : 'issued',
       ...(row.subscriptionUrl && row.expiresAt && row.expiresAt > now
-        ? { subscriptionUrl: row.subscriptionUrl, revision: row.revision }
+        ? { revision: row.revision }
         : {}),
     };
+  }
+
+  async profileSource(access: { id: string; expiresAt: Date; confirmedDeviceLimit: number; confirmedResetRevision: number }) {
+    const row = await this.database.client.whiteAccess.findUnique({ where: { subscriptionId: access.id } });
+    if (!row?.issuedAt) return null;
+    if (!this.panel || !this.squadUuid || !row.subscriptionUrl || !row.panelUserId || row.expiresAt?.getTime() !== access.expiresAt.getTime() ||
+        row.deviceLimit !== access.confirmedDeviceLimit || row.deviceResetRevision !== access.confirmedResetRevision) {
+      throw new Error('Белый аккаунт не синхронизирован с основным.');
+    }
+    const identity = { username: username(access.id), telegramId: row.telegramId };
+    const quota = await this.panel.whiteTraffic(identity, row.panelUserId, {
+      ...identity, panelUserId: row.panelUserId, squadUuid: this.squadUuid, expiresAt: access.expiresAt,
+      limitBytes: row.targetBytes, deviceLimit: access.confirmedDeviceLimit,
+    });
+    return { url: row.subscriptionUrl, remainingBytes: Math.max(0, quota.limitBytes - quota.usedBytes) };
+  }
+
+  async observeProfileDelivery(subscriptionId: string, problem?: string) {
+    const threshold = 3;
+    if (!problem) {
+      await this.database.client.whiteAccess.updateMany({
+        where: { subscriptionId, deliveryFailures: { gt: 0 } }, data: { deliveryFailures: 0 },
+      });
+      return;
+    }
+    await this.database.client.$transaction(async (tx) => {
+      const [row] = await tx.whiteAccess.updateManyAndReturn({
+        where: { subscriptionId, deliveryFailures: { lt: threshold } },
+        data: { deliveryFailures: { increment: 1 } }, select: { deliveryFailures: true, telegramId: true },
+      });
+      if (row?.deliveryFailures === threshold) {
+        await queueAdminNotification(tx,
+          `Graphite: единая подписка трижды вернула 503 из-за белого доступа.\nTelegram ID: ${row.telegramId}\n${problem}`);
+      }
+    });
   }
 
   async quota(subscriptionId: string, now: Date): Promise<WhiteQuota | null> {

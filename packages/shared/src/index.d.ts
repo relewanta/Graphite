@@ -22,7 +22,6 @@ export interface BillingOrder {
 
 export interface WhiteStatus {
   status: 'unissued' | 'updating' | 'issued';
-  subscriptionUrl?: string;
   revision?: number;
 }
 

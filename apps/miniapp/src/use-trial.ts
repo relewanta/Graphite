@@ -39,7 +39,7 @@ export function useTrial(initData: string) {
   const white = trial.data?.white;
   const quota = useQuery({
     queryKey: ['white-traffic', initData, white?.revision],
-    enabled: !expired && !!white?.subscriptionUrl,
+    enabled: !expired && white?.revision !== undefined,
     queryFn: () => fetchWhiteQuota(initData),
     retry: false,
     staleTime: 30_000,

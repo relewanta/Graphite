@@ -89,18 +89,17 @@ function whiteStatus(value: unknown): MiniappStatus['white'] {
   if (value === undefined) return undefined;
   if (value && typeof value === 'object') {
     const data: Record<string, unknown> = Object.fromEntries(Object.entries(value));
-    const { status, subscriptionUrl, revision, package: offer, canBuy } = data;
+    const { status, revision, package: offer, canBuy } = data;
     const whitePackage = offer && typeof offer === 'object' && 'bytes' in offer && positiveInteger(offer.bytes) &&
       'priceKopecks' in offer && positiveInteger(offer.priceKopecks)
       ? { bytes: offer.bytes, priceKopecks: offer.priceKopecks }
       : null;
     if ((status === 'unissued' || status === 'updating' || status === 'issued') && typeof canBuy === 'boolean' &&
-        ((subscriptionUrl === undefined && revision === undefined) ||
-          (typeof subscriptionUrl === 'string' && isSafeHttpsUrl(subscriptionUrl) && positiveInteger(revision))) &&
+        (revision === undefined || positiveInteger(revision)) &&
         (offer === null || whitePackage)) {
       return {
         status, canBuy, package: whitePackage,
-        ...(typeof subscriptionUrl === 'string' && positiveInteger(revision) ? { subscriptionUrl, revision } : {}),
+        ...(positiveInteger(revision) ? { revision } : {}),
       };
     }
   }
@@ -116,7 +115,8 @@ function deviceStatus(input: unknown): DeviceStatus | undefined {
   if (!input || typeof input !== 'object') throw new MiniappError(502);
   const data: Record<string, unknown> = Object.fromEntries(Object.entries(input));
   const { limit, renewalDevices, offers, nextLimit, canReduce, requestedLimit, scheduled, updating } = data;
-  if (!deviceLimit(limit) || !deviceLimit(renewalDevices) || !Array.isArray(offers) || !deviceLimit(nextLimit) ||
+  if ((limit !== 1 && !deviceLimit(limit)) || !deviceLimit(renewalDevices) || !Array.isArray(offers) ||
+      (nextLimit !== 1 && !deviceLimit(nextLimit)) ||
       typeof canReduce !== 'boolean' || (requestedLimit !== null && !deviceLimit(requestedLimit)) ||
       typeof updating !== 'boolean') throw new MiniappError(502);
   const parsedOffers = (offers as unknown[]).map((offer) => {

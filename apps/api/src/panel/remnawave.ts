@@ -3,6 +3,7 @@ import type { ClaimedTrial } from './panel-tasks.js';
 
 const { CreateUserCommand, DeleteAllUserHwidDevicesCommand, DisableUserCommand, ERRORS, GetUserByUsernameCommand, UpdateUserCommand } = contract;
 const DEVICE_LIMIT = 3;
+export const TRIAL_DEVICE_LIMIT = 1;
 const TRAFFIC_LIMIT_BYTES = 0;
 
 export interface PanelAccount {
@@ -24,7 +25,7 @@ export interface WhiteTarget extends AccountIdentity {
 export interface WhitePanel {
   provisionWhite(target: WhiteTarget): Promise<PanelAccount>;
   resetDevices?(id: number): Promise<void>;
-  whiteTraffic(identity: AccountIdentity, id: bigint): Promise<{ limitBytes: number; usedBytes: number }>;
+  whiteTraffic(identity: AccountIdentity, id: bigint, expected?: WhiteTarget): Promise<{ limitBytes: number; usedBytes: number }>;
 }
 
 export interface TrialPanel {
@@ -64,12 +65,12 @@ export class RemnawaveClient implements TrialPanel, WhitePanel {
   }
 
   async findTrial(trial: ClaimedTrial): Promise<PanelAccount | null> {
-    return this.lookup(trial, true);
+    return this.lookup(trial, true, TRIAL_DEVICE_LIMIT);
   }
 
-  private async lookup(trial: ClaimedTrial, matchTerms: boolean): Promise<PanelAccount | null> {
+  private async lookup(trial: ClaimedTrial, matchTerms: boolean, deviceLimit = DEVICE_LIMIT): Promise<PanelAccount | null> {
     const found = await this.findUser(trial.username);
-    return found && this.checkAccount(found.endpoint, found.account, trial, matchTerms);
+    return found && this.checkAccount(found.endpoint, found.account, trial, matchTerms, deviceLimit);
   }
 
   private async findUser(username: string, timeoutMs?: number) {
@@ -92,8 +93,8 @@ export class RemnawaveClient implements TrialPanel, WhitePanel {
   }
 
   async createTrial(trial: ClaimedTrial): Promise<PanelAccount> {
-    const created = await this.createUser(trial, this.accountTerms(trial));
-    return this.checkAccount(created.endpoint, created.account, trial);
+    const created = await this.createUser(trial, this.accountTerms(trial, TRIAL_DEVICE_LIMIT));
+    return this.checkAccount(created.endpoint, created.account, trial, true, TRIAL_DEVICE_LIMIT);
   }
 
   private async createUser(identity: AccountIdentity, terms: ReturnType<RemnawaveClient['accountTerms']>) {
@@ -226,11 +227,12 @@ export class RemnawaveClient implements TrialPanel, WhitePanel {
     }
   }
 
-  async whiteTraffic(identity: AccountIdentity, id: bigint) {
+  async whiteTraffic(identity: AccountIdentity, id: bigint, expected?: WhiteTarget) {
     const found = await this.findUser(identity.username, 1_500);
     if (!found) throw new PanelError({ method: 'GET', path: GetUserByUsernameCommand.url(identity.username) },
       'White user was not found.', false);
-    this.accountIdentity(found.endpoint, found.account, identity, id);
+    if (expected) this.checkWhite(found.endpoint, found.account, expected);
+    else this.accountIdentity(found.endpoint, found.account, identity, id);
     return this.traffic(found.endpoint, found.account);
   }
 

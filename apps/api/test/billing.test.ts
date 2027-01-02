@@ -1,12 +1,14 @@
 import { createHash, createHmac, randomUUID } from 'node:crypto';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { request as httpRequest } from 'node:http';
 import { GrammyError } from 'grammy';
 import type { Api } from 'grammy';
 import type { BillingOrder, MiniappStatus } from '@graphite/shared';
 import { afterAll, beforeAll, expect, it, vi } from 'vitest';
 import { readBillingConfig, readDatabaseUrl } from '../src/env.js';
 import type { WhitePanel } from '../src/panel/remnawave.js';
+import type { PanelSubscriptionClient } from '../src/panel/subscription-client.js';
 import type { PaymentLink, PaymentStatus, Platega } from '../src/billing/platega.js';
 
 const dist = '../dist/';
@@ -31,6 +33,7 @@ const whitePanel = {
   provisionWhite: vi.fn<WhitePanel['provisionWhite']>(),
   whiteTraffic: vi.fn<WhitePanel['whiteTraffic']>(),
 } satisfies WhitePanel;
+const publicPanel = { fetchProfile: vi.fn<PanelSubscriptionClient['fetchProfile']>() };
 
 const config = {
   baseUrl: 'https://platega.example.test', merchantId: randomUUID(), secret: 'fixture-only',
@@ -121,8 +124,9 @@ beforeAll(async () => {
   tasks = new PanelTasks(database);
   trials = new TrialsService(database, tasks);
   billing = new BillingService(database, trials, config, provider);
-  app = await createApp(databaseUrl, { botToken, mainSquadUuid: config.mainSquadUuid, whiteEnabled: true },
-    config, provider, { panel: whitePanel, squadUuid: whiteSquad }, admin);
+  app = await createApp(databaseUrl, { botToken, mainSquadUuid: config.mainSquadUuid, whiteEnabled: true,
+    subscriptionOrigin: 'https://subs.example.test' },
+    config, provider, { panel: whitePanel, squadUuid: whiteSquad }, admin, publicPanel);
   await app.listen(0, '127.0.0.1');
   admin.host = new URL(await app.getUrl()).host;
 }, 30_000);
@@ -637,7 +641,9 @@ it('shares the invoice slot across products, preserves the package on replacemen
     [expect.objectContaining({ limitBytes: pending.targetBytes, expiresAt: confirmed.paidUntil, squadUuid: whiteSquad })],
     [expect.objectContaining({ limitBytes: pending.targetBytes, expiresAt: confirmed.paidUntil, squadUuid: whiteSquad })],
   ]);
-  expect(await (await request(telegramId)).json()).toMatchObject({ white: { subscriptionUrl: account.subscriptionUrl } });
+  const issued = await (await request(telegramId)).json();
+  expect(issued).toMatchObject({ white: { status: 'issued', revision: 1 } });
+  expect(JSON.stringify(issued)).not.toContain(account.subscriptionUrl);
 });
 
 it('caches the authenticated white quota, refreshes after issuance and leaves the rest of the screen usable on failure', async () => {
@@ -881,4 +887,149 @@ it('preserves both a manual grant and a confirmed renewal when they contend for 
   expect(await database.client.subscription.findUniqueOrThrow({ where: { id: subscriptionId } })).toMatchObject({
     paidUntil: new Date(expiry.getTime() + 32 * 86_400_000), expiresAt: expiry,
   });
+});
+
+it('keeps the first paid renewal at the base price and upgrades the confirmed trial slot on the same link', async () => {
+  const id = 170;
+  const trialEnd = new Date(Date.now() + utcDay);
+  const subscriptionId = await issuedTrial(id, trialEnd);
+  const initial: MiniappStatus = await (await request(id)).json();
+  expect(initial.billing?.devices).toMatchObject({ limit: 1, renewalDevices: 3, offers: [] });
+  const order = await start(id);
+  expect(order.amountKopecks).toBe(config.priceKopecks);
+  await confirmDeviceOrder(order);
+  const saved = await database.client.subscription.findUniqueOrThrow({ where: { id: subscriptionId } });
+  expect(saved).toMatchObject({ paidUntil: new Date(trialEnd.getTime() + 30 * utcDay), deviceLimit: 3, confirmedDeviceLimit: 1 });
+  expect((await (await request(id)).json()).access).toEqual(initial.access);
+  const panel = {
+    findTrial: vi.fn(), createTrial: vi.fn(),
+    provisionPaid: vi.fn().mockResolvedValue({ id, subscriptionUrl: 'https://vpn.example.test/main' }),
+  };
+  const renewalTasks = new PanelTasks(database);
+  vi.spyOn(renewalTasks, 'next').mockResolvedValueOnce(await database.client.panelTask.findUniqueOrThrow({ where: { subscriptionId } }));
+  const worker = new TrialWorker(database, renewalTasks, trials, panel);
+  expect(await worker.processNext(new Date())).toBe(true);
+  expect(panel.provisionPaid).toHaveBeenCalledWith(expect.objectContaining({ subscriptionId }), BigInt(id), 3);
+  const renewed: MiniappStatus = await (await request(id)).json();
+  expect(renewed.access).toMatchObject({
+    ...initial.access, status: 'issued', paid: true, expiresAt: saved.paidUntil!.toISOString(),
+  });
+  expect(await database.client.whiteAccess.findUnique({ where: { subscriptionId } })).toMatchObject({ targetBytes: BigInt(trialBytes) });
+});
+
+it('does not expect white provisioning after a paid purchase without trial or traffic', async () => {
+  const telegramId = 172;
+  const order = await start(telegramId);
+  const applied = await confirmDeviceOrder(order);
+  expect(applied).toMatchObject({ state: 'PAID', accessExpiresAt: expect.any(Date) });
+  const subscription = await database.client.subscription.findUniqueOrThrow({ where: { userId: applied.userId } });
+  await Promise.all(Array.from({ length: 2 }, () => database.client.$transaction((tx) => trials.confirm(tx,
+    subscription.id, applied.accessExpiresAt!, { id: telegramId, subscriptionUrl: 'https://vpn.example.test/main' },
+    BigInt(telegramId), false, new Date()))));
+  const first: MiniappStatus = await (await request(telegramId)).json();
+  expect(first).toMatchObject({ access: { status: 'issued', paid: true }, white: { status: 'unissued', canBuy: true } });
+  expect(await database.client.whiteAccess.findUnique({ where: { subscriptionId: subscription.id } })).toBeNull();
+  await billing.reportOverdueAccess(new Date(Date.now() + 660_000));
+  expect(await database.client.billingNotice.findFirst({ where: { orderId: order.id } })).toBeNull();
+});
+
+it('serves a single profile URL, keeps known zero white quota distinct from failure and alerts once per white incident', async () => {
+  const telegramId = 171;
+  const expiry = new Date(Date.now() + utcDay);
+  const subscriptionId = await issuePaidDevices(telegramId, 3, expiry);
+  const status: MiniappStatus = await (await request(telegramId)).json();
+  if (status.access.status !== 'issued') throw new Error('Expected issued subscription');
+  const publicUrl = new URL(status.access.subscriptionUrl);
+  const source = '/api/vpn/sub/';
+  expect(publicUrl.origin).toBe('https://subs.example.test');
+  expect(publicUrl.pathname).toMatch(/^\/api\/vpn\/sub\/[\w-]{43}$/);
+  const appUrl = await app.getUrl();
+  const download = (path = publicUrl.pathname, host = publicUrl.host, method = 'GET') => new Promise<Response>((resolve, reject) => {
+    const request = httpRequest(`${appUrl}${path}`, { method, headers: { Host: host, 'User-Agent': 'Happ/4.8.17', 'X-Hwid': 'fixture-hwid' } }, (response) => {
+      let body = '';
+      response.setEncoding('utf8');
+      response.on('data', (part: string) => { body += part; });
+      response.on('error', reject);
+      response.on('end', () => resolve(new Response(body, {
+        status: response.statusCode, headers: Object.entries(response.headers).flatMap(([name, value]) =>
+          value === undefined ? [] : [[name, String(value)]]),
+      })));
+    });
+    request.on('error', reject);
+    request.end();
+  });
+  const mainProfile = { remarks: 'Main', outbounds: [{ protocol: 'vless' }] };
+  const whiteProfile = { remarks: 'White', outbounds: [{ protocol: 'vless' }] };
+  const response = (profiles: typeof mainProfile[]) => ({
+    kind: 'profiles' as const, format: 'xray-json' as const, profiles,
+    headers: new Headers({ 'profile-title': 'Graphite test', 'x-hwid-active': 'true' }),
+  });
+  publicPanel.fetchProfile.mockReset().mockResolvedValue(response([mainProfile]));
+  expect((await download(source + 'A'.repeat(43))).status).toBe(404);
+  expect((await download(publicUrl.pathname, 'other.example.test')).status).toBe(404);
+  expect((await download(publicUrl.pathname, publicUrl.host, 'HEAD')).status).toBe(405);
+  expect(publicPanel.fetchProfile).not.toHaveBeenCalled();
+
+  const ordinary = await download();
+  expect(ordinary.status).toBe(200);
+  expect(ordinary.headers.get('cache-control')).toBe('no-store');
+  expect(ordinary.headers.get('profile-title')).toBe('Graphite test');
+  expect(ordinary.headers.get('subscription-userinfo')).toContain(`expire=${Math.floor(expiry.getTime() / 1_000)}`);
+  expect(await ordinary.json()).toEqual([mainProfile]);
+
+  const whiteUrl = 'https://vpn.example.test/white';
+  await database.client.whiteAccess.update({ where: { subscriptionId }, data: {
+    issuedAt: new Date(), expiresAt: expiry, deviceLimit: 3, subscriptionUrl: whiteUrl, panelUserId: 99_171n, nextAttemptAt: null,
+  } });
+  publicPanel.fetchProfile.mockImplementation(async (url) => response(url === whiteUrl ? [whiteProfile] : [mainProfile]));
+  whitePanel.whiteTraffic.mockResolvedValue({ limitBytes: trialBytes, usedBytes: trialBytes });
+  expect(await (await download()).json()).toEqual([mainProfile]);
+  whitePanel.whiteTraffic.mockResolvedValue({ limitBytes: trialBytes, usedBytes: 0 });
+  expect(await (await download()).json()).toEqual([mainProfile, whiteProfile]);
+
+  publicPanel.fetchProfile.mockImplementation(async (url) => url === whiteUrl
+    ? { kind: 'denied', status: 200, headers: new Headers({ 'x-hwid-max-devices-reached': 'true' }) } : response([mainProfile]));
+  for (let attempt = 0; attempt < 4; attempt++) {
+    const failed = await download();
+    expect(failed.status).toBe(503);
+    expect(await failed.text()).toBe('');
+  }
+  const alert = { where: { text: { contains: `Telegram ID: ${telegramId}` } } };
+  expect(await database.client.adminNotification.count(alert)).toBe(1);
+
+  publicPanel.fetchProfile.mockResolvedValue({ kind: 'denied', status: 200, headers: new Headers({ 'x-hwid-max-devices-reached': 'true' }) });
+  publicPanel.fetchProfile.mockClear();
+  const denied = await download();
+  expect(denied.status).toBe(403);
+  expect(denied.headers.get('x-hwid-max-devices-reached')).toBe('true');
+  expect(denied.headers.get('content-type')).toContain('text/plain');
+  expect(await denied.text()).toBe('Лимит устройств исчерпан.');
+  expect(publicPanel.fetchProfile).toHaveBeenCalledTimes(1);
+
+  const remarkBody = 'fixture-panel-remark';
+  publicPanel.fetchProfile.mockReset().mockResolvedValue({ kind: 'denied', status: 200, remarkBody,
+    headers: new Headers({ 'x-hwid-max-devices-reached': 'true', 'content-type': 'text/plain; charset=utf-8' }) });
+  const note = await download();
+  expect(note.status).toBe(200);
+  expect(note.headers.get('x-hwid-max-devices-reached')).toBe('true');
+  expect(await note.text()).toBe(remarkBody);
+  expect(publicPanel.fetchProfile).toHaveBeenCalledTimes(1);
+
+  publicPanel.fetchProfile.mockResolvedValue({ kind: 'unsupported', headers: new Headers() });
+  const unsupported = await download();
+  expect(unsupported.status).toBe(406);
+  expect(await unsupported.text()).toBe('');
+
+  publicPanel.fetchProfile.mockResolvedValue(response([mainProfile]));
+  whitePanel.whiteTraffic.mockResolvedValue({ limitBytes: trialBytes, usedBytes: trialBytes });
+  await download();
+  expect(await database.client.whiteAccess.findUnique({ where: { subscriptionId }, select: { deliveryFailures: true } }))
+    .toEqual({ deliveryFailures: 0 });
+  await database.client.subscription.update({ where: { id: subscriptionId }, data: { expiresAt: new Date() } });
+  expect((await download()).status).toBe(404);
+  const otherToken = source + 'B'.repeat(43);
+  for (let attempt = 0; attempt < 20; attempt++) expect((await download(otherToken)).status).toBe(404);
+  const limited = await download(otherToken);
+  expect(limited.status).toBe(429);
+  expect(Number(limited.headers.get('retry-after'))).toBeGreaterThan(0);
 });

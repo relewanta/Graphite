@@ -1,4 +1,4 @@
-import { expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import type { ClaimedTrial } from '../src/panel/panel-tasks.js';
 
 const clientPath = '../dist/panel/remnawave.js';
@@ -7,6 +7,8 @@ const { RemnawaveClient }: typeof import('../src/panel/remnawave.js') = await im
 const uuid = '56e53ade-2182-46cf-a3af-5b1887d7e276';
 const now = new Date('2026-12-27T09:00:00.000Z');
 const expiresAt = new Date('2026-12-30T09:00:00.000Z');
+beforeEach(() => vi.setSystemTime(now));
+afterEach(() => vi.useRealTimers());
 const trial: ClaimedTrial = {
   id: uuid,
   subscriptionId: uuid,
@@ -35,8 +37,8 @@ const account = {
   },
 };
 
-it('sends a 3-device, unlimited trial for the main squad only to Remnawave 3.4.11', async () => {
-  const fetcher = vi.fn<typeof fetch>().mockResolvedValue(Response.json({ response: account }, { status: 201 }));
+it('sends a one-device, unlimited trial for the main squad only to Remnawave 3.4.11', async () => {
+  const fetcher = vi.fn<typeof fetch>().mockResolvedValue(Response.json({ response: { ...account, hwidDeviceLimit: 1 } }, { status: 201 }));
   const client = new RemnawaveClient('https://panel.example.test', 'fixture-token', fetcher);
 
   expect(await client.createTrial(trial)).toEqual({ id: 42, subscriptionUrl });
@@ -51,7 +53,7 @@ it('sends a 3-device, unlimited trial for the main squad only to Remnawave 3.4.1
     telegramId: 123,
     trafficLimitBytes: 0,
     trafficLimitStrategy: 'NO_RESET',
-    hwidDeviceLimit: 3,
+    hwidDeviceLimit: 1,
     activeInternalSquads: [uuid],
   });
 });
@@ -74,7 +76,7 @@ it('distinguishes official absence and duplicate errors and refuses a mismatched
 it('treats the username lookup A063 as absence so the trial can be created', async () => {
   const fetcher = vi.fn<typeof fetch>()
     .mockResolvedValueOnce(Response.json({ errorCode: 'A063' }, { status: 404 }))
-    .mockResolvedValueOnce(Response.json({ response: account }, { status: 201 }));
+    .mockResolvedValueOnce(Response.json({ response: { ...account, hwidDeviceLimit: 1 } }, { status: 201 }));
   const client = new RemnawaveClient('https://panel.example.test', 'fixture-token', fetcher);
 
   const issued = await client.findTrial(trial) ?? await client.createTrial(trial);

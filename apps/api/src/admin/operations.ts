@@ -52,7 +52,7 @@ export class AdminOperations {
         const result = await this.subscriptions.grantDays(tx, id, Number(identity.externalId), squad, now, amount);
         detail = { amount, previous: result.previous?.toISOString() ?? null, target: result.target.toISOString() };
       } else {
-        const subscription = await this.subscriptions.issuedSubscriptionId(tx, id);
+      const subscription = await this.subscriptions.activePaidSubscriptionId(tx, id, now);
         if (!subscription || !this.whiteEnabled) throw new ConflictException('Белый доступ недоступен для этого пользователя.');
         const result = await this.white.grantGigabytes(tx, subscription, BigInt(identity.externalId), gigabytesToBytes(amount), now);
         if (!result) throw new ConflictException('Превышен допустимый лимит трафика.');

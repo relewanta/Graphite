@@ -7,7 +7,7 @@ import { Api } from 'grammy';
 import { BillingService } from '../billing/billing.service.js';
 import { BillingWorker } from '../billing/billing-worker.js';
 import { DatabaseService } from '../database.service.js';
-import { readBillingConfig, readBotToken, readDatabaseUrl, readMiniappUrl, readRemnawaveConfig, readWhiteSquadUuid } from '../env.js';
+import { readBillingConfig, readBotToken, readDatabaseUrl, readMiniappUrl, readOperatorTelegramId, readRemnawaveConfig, readWhiteSquadUuid } from '../env.js';
 import { SubscriptionReminders } from '../notifications/subscription-reminders.js';
 import { WhiteAccess } from '../panel/white-access.js';
 import { PanelTasks } from '../panel/panel-tasks.js';
@@ -21,6 +21,7 @@ let billingConfig: ReturnType<typeof readBillingConfig>;
 let telegram: Api | undefined;
 let whiteSquadUuid: string | null;
 let miniappUrl: string | undefined;
+let operatorId: number | undefined;
 let panel: ReturnType<typeof readRemnawaveConfig>;
 try {
   databaseUrl = readDatabaseUrl(process.env);
@@ -28,6 +29,7 @@ try {
   billingConfig = readBillingConfig(process.env);
   adminConfig = readAdminConfig(process.env);
   whiteSquadUuid = readWhiteSquadUuid(process.env);
+  operatorId = adminConfig?.operatorId ?? (process.env.SUBSCRIPTION_URL ? readOperatorTelegramId(process.env) : undefined);
   if (billingConfig || process.env.TELEGRAM_BOT_TOKEN?.trim()) {
     telegram = new Api(readBotToken(process.env), { timeoutSeconds: 8 });
     miniappUrl = readMiniappUrl(process.env);
@@ -54,9 +56,9 @@ const shutdown = new AbortController();
 process.once('SIGINT', () => shutdown.abort());
 process.once('SIGTERM', () => shutdown.abort());
 
-const adminTelegram = adminConfig && telegram
+const adminTelegram = operatorId && telegram
   ? new AdminTelegramWorker(database, new UsersService(database),
-    new Api(readBotToken(process.env), { timeoutSeconds: 60 }), String(adminConfig.operatorId))
+    new Api(readBotToken(process.env), { timeoutSeconds: 60 }), String(operatorId))
   : null;
 
 const adminQueue = (async () => {

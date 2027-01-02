@@ -5,11 +5,6 @@ const subscriptionUrl = 'https://example.test/subscription';
 const expiresAt = '2030-01-01T00:00:00Z';
 const responses = {
   'main subscription': (url: string) => ({ status: 'issued', expiresAt, subscriptionUrl: url }),
-  'white subscription': (url: string) => ({
-    access: { status: 'available' },
-    billing: null,
-    white: { status: 'issued', subscriptionUrl: url, revision: 1, package: null, canBuy: false },
-  }),
   'payment link': (url: string) => ({
     access: { status: 'available' },
     billing: {
@@ -27,6 +22,14 @@ const responses = {
     },
   }),
 };
+
+it('reads white quota metadata without storing an upstream URL', async () => {
+  vi.stubGlobal('fetch', async () => Response.json({
+    access: { status: 'available' }, billing: null,
+    white: { status: 'issued', revision: 1, subscriptionUrl, package: null, canBuy: true },
+  }));
+  expect((await fetchStatus('test')).white).toEqual({ status: 'issued', revision: 1, package: null, canBuy: true });
+});
 
 afterEach(() => {
   vi.unstubAllGlobals();

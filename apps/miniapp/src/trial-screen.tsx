@@ -2,7 +2,6 @@ import { useState } from 'react';
 import { useTrial } from './use-trial';
 import { MiniappError } from './trial-api';
 import { MainAccess } from './main-access';
-import { SubscriptionLink } from './subscription-link';
 
 const priceFormat = new Intl.NumberFormat('ru', { style: 'currency', currency: 'RUB' });
 const dateFormat = new Intl.DateTimeFormat('ru', { dateStyle: 'medium', timeStyle: 'short' });
@@ -37,8 +36,8 @@ export function TrialScreen({ initData }: { initData: string }) {
       {white && (white.canBuy || white.status !== 'unissued') && (
         <section aria-label="Белые списки">
           <h2>Белые списки</h2>
-          {white.subscriptionUrl && <SubscriptionLink url={white.subscriptionUrl} />}
-          {white.subscriptionUrl && quota && <p>Осталось {trafficFormat.format(quota.remainingBytes / gigabytes)} из {trafficFormat.format(quota.limitBytes / gigabytes)} ГБ</p>}
+          {white.status === 'unissued' && <p>Белый трафик — 0 ГБ.</p>}
+          {quota && <p>Осталось {trafficFormat.format(quota.remainingBytes / gigabytes)} из {trafficFormat.format(quota.limitBytes / gigabytes)} ГБ</p>}
           {white.status === 'updating' && <p role="status">Обновляем доступ к белым спискам…</p>}
           {white.canBuy && white.package && !order && (
             <button type="button" disabled={activation.isPending} onClick={() => activation.mutate({ type: 'white-package' })}>

@@ -71,7 +71,7 @@ export class BillingService {
     const visible = order ? await this.present(order) : null;
     const now = new Date();
     const terms = await this.subscriptions.deviceTerms(userId, now);
-    const renewalDevices = terms.nextLimit - terms.toRemove;
+    const renewalDevices = Math.max(PLAN_DEVICES, terms.nextLimit - terms.toRemove);
     const { devicePriceKopecks } = this.config;
     const remainingMs = terms.paidUntil ? terms.paidUntil.getTime() - now.getTime() : 0;
     const offers = terms.activePaid
@@ -137,7 +137,7 @@ export class BillingService {
         if (amountKopecks > 2_147_483_647) throw new ConflictException('Сумма превышает лимит счёта.');
       }
       if (orderKind === 'SUBSCRIPTION') {
-        devices = terms.nextLimit - terms.toRemove;
+        devices = Math.max(PLAN_DEVICES, terms.nextLimit - terms.toRemove);
         days = PLAN_DAYS;
         amountKopecks = this.renewalPrice(devices);
         reductionVersion = terms.toRemove ? terms.reductionVersion : null;
@@ -287,8 +287,8 @@ export class BillingService {
     if (order.kind === 'TRAFFIC_PACKAGE') {
       return !white?.issuedAt || white.issuedAt < appliedAt ? 'Remnawave пока не выдала пакет трафика' : null;
     }
-    if (this.config.whitePackage && order.accessExpiresAt && order.accessExpiresAt > now &&
-        (!white?.expiresAt || white.expiresAt < order.accessExpiresAt)) {
+    if (white && order.accessExpiresAt && order.accessExpiresAt > now &&
+        (!white.expiresAt || white.expiresAt < order.accessExpiresAt)) {
       return 'Remnawave пока не подтвердила срок белого аккаунта';
     }
     if (order.kind !== 'DEVICE_ADDON' || !order.deviceTermEndsAt || order.deviceTermEndsAt <= appliedAt) return null;
@@ -298,7 +298,7 @@ export class BillingService {
     if (newerAddOn) return null;
     const terms = await this.subscriptions.deviceTerms(order.userId, now, tx);
     if (terms.updating) return 'Remnawave пока не обновила основной лимит устройств';
-    return this.config.whitePackage && (white?.deviceLimit !== terms.limit || white.deviceResetRevision !== terms.resetRevision)
+    return white && (white.deviceLimit !== terms.limit || white.deviceResetRevision !== terms.resetRevision)
       ? 'Remnawave пока не обновила лимит белого аккаунта' : null;
   }
 
@@ -559,7 +559,7 @@ export class BillingService {
       const terms = await this.subscriptions.deviceTerms(order.userId, appliedAt, tx);
       const reduction = order.reductionVersion !== null && terms.toRemove > 0 &&
         terms.reductionVersion === order.reductionVersion;
-      const expected = terms.nextLimit - (reduction ? terms.toRemove : 0);
+      const expected = Math.max(PLAN_DEVICES, terms.nextLimit - (reduction ? terms.toRemove : 0));
       const match = (order.deviceBaseline ?? PLAN_DEVICES) === terms.limit && order.devices === expected &&
         (order.reductionVersion === null || reduction);
       if (match && reduction) await this.subscriptions.scheduleReduction(tx, order.userId, expected, appliedAt);

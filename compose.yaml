@@ -19,6 +19,7 @@ x-billing-env: &billing-env
   BILLING_ADMIN_TELEGRAM_ID: ${BILLING_ADMIN_TELEGRAM_ID-}
   PLATEGA_IDEMPOTENCY_WINDOW_SECONDS: ${PLATEGA_IDEMPOTENCY_WINDOW_SECONDS-}
   MINIAPP_URL: ${MINIAPP_URL-https://my.kalitka.stream}
+  SUBSCRIPTION_URL: ${SUBSCRIPTION_URL-}
   TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN-}
   REMNAWAVE_MAIN_SQUAD_UUID: ${REMNAWAVE_MAIN_SQUAD_UUID-}
 
@@ -60,6 +61,7 @@ services:
     command: ["node", "apps/api/dist/main.js"]
     environment:
       <<: [*database-env, *billing-env, *panel-env, *admin-env]
+      REMNAWAVE_SUBSCRIPTION_GATE: ${REMNAWAVE_SUBSCRIPTION_GATE-}
     ports:
       - "127.0.0.1:3000:3000"
     depends_on:
@@ -136,6 +138,7 @@ services:
     environment:
       MINIAPP_URL: ${MINIAPP_URL-https://my.kalitka.stream}
       ADMIN_URL: ${ADMIN_URL:-https://admin.kalitka.stream}
+      SUBSCRIPTION_URL: ${SUBSCRIPTION_URL:-https://subs.localhost}
     ports:
       - "80:80"
       - "443:443"

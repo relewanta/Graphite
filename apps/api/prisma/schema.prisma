@@ -55,6 +55,7 @@ model Subscription {
   paidUntil          DateTime?  @map("paid_until") @db.Timestamptz(3)
   panelUserId        BigInt?    @unique @map("panel_user_id")
   subscriptionUrl    String?    @map("subscription_url")
+  publicToken        String?    @unique @map("public_token")
   task               PanelTask?
   whiteAccess        WhiteAccess?
   reminders          SubscriptionReminder[]
@@ -109,6 +110,7 @@ model WhiteAccess {
   deviceLimit    Int          @default(3) @map("device_limit")
   deviceResetRevision Int     @default(0) @map("device_reset_revision")
   revision       Int          @default(0)
+  deliveryFailures Int        @default(0) @map("delivery_failures")
   nextAttemptAt  DateTime?    @map("next_attempt_at") @db.Timestamptz(3)
   attempts       Int          @default(0)
 

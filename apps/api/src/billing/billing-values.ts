@@ -19,7 +19,7 @@ const MIN_DEVICE_PAYMENT = 100;
 const PERIOD_MS = BigInt(PLAN_DAYS * 86_400_000);
 
 export function renewalPrice(basePrice: number, devicePrice: number, devices: number) {
-  return basePrice + devicePrice * (devices - PLAN_DEVICES);
+  return basePrice + devicePrice * Math.max(0, devices - PLAN_DEVICES);
 }
 
 export function devicePurchasePrice(devicePrice: number, quantity: number, remainingMs: number) {

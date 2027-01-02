@@ -20,10 +20,10 @@ export class MiniappService {
     const userId = profile
       ? await this.users.observeTelegram(telegramId, profile.username, profile.observedAt)
       : await this.users.findByTelegramId(telegramId);
-    if (!this.billing && !this.config.whiteEnabled) return this.trials.access(userId);
+    if (!this.billing && !this.config.whiteEnabled) return this.trials.access(userId, this.config.subscriptionOrigin);
     const now = new Date();
     const [access, billing, confirmed] = await Promise.all([
-      this.trials.access(userId, now), this.billing?.overview(userId) ?? null,
+      this.trials.access(userId, this.config.subscriptionOrigin, now), this.billing?.overview(userId) ?? null,
       this.config.whiteEnabled && userId ? this.trials.confirmedAccess(userId, now) : null,
     ]);
     if (!this.config.whiteEnabled) return { access, billing };
@@ -83,6 +83,6 @@ export class MiniappService {
 
   async activate(telegramId: number) {
     const userId = await this.users.ensureTelegramUser(telegramId);
-    return this.trials.reserve(userId, telegramId, this.config.mainSquadUuid);
+    return this.trials.reserve(userId, telegramId, this.config.mainSquadUuid, this.config.subscriptionOrigin);
   }
 }

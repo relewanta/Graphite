@@ -1,20 +1,24 @@
 import { readAdminConfig } from './admin/auth.js';
-import { readBillingConfig, readBotToken, readDatabaseUrl, readMainSquadUuid, readRemnawaveConfig, readWhiteSquadUuid } from './env.js';
+import { readBillingConfig, readBotToken, readDatabaseUrl, readMainSquadUuid, readRemnawaveConfig, readSubscriptionConfig, readWhiteSquadUuid } from './env.js';
 import type { MiniappConfig } from './miniapp/miniapp-config.js';
 
 let databaseUrl: string;
 let adminConfig: ReturnType<typeof readAdminConfig>;
 let billingConfig: ReturnType<typeof readBillingConfig>;
 let miniappConfig: MiniappConfig;
-let white: (ReturnType<typeof readRemnawaveConfig> & { squadUuid: string }) | undefined;
+let panel: ReturnType<typeof readRemnawaveConfig>;
+let subscription: ReturnType<typeof readSubscriptionConfig>;
+let squadUuid: string | null;
 try {
   billingConfig = readBillingConfig(process.env);
   adminConfig = readAdminConfig(process.env);
   databaseUrl = readDatabaseUrl(process.env);
-  const squadUuid = readWhiteSquadUuid(process.env);
-  if (squadUuid) white = { ...readRemnawaveConfig(process.env), squadUuid };
+  squadUuid = readWhiteSquadUuid(process.env);
+  panel = readRemnawaveConfig(process.env);
+  subscription = readSubscriptionConfig(process.env);
   miniappConfig = {
-    botToken: readBotToken(process.env), mainSquadUuid: readMainSquadUuid(process.env), whiteEnabled: !!white,
+    botToken: readBotToken(process.env), mainSquadUuid: readMainSquadUuid(process.env),
+    whiteEnabled: !!squadUuid, subscriptionOrigin: subscription.origin,
   };
 } catch (error) {
   console.error(error instanceof Error ? error.message : 'Invalid API environment.');
@@ -23,11 +27,11 @@ try {
 
 try {
   const { createApp } = await import('./app.module.js');
-  const whitePanel = white && {
-    panel: new (await import('./panel/remnawave.js')).RemnawaveClient(white.baseUrl, white.token),
-    squadUuid: white.squadUuid,
-  };
-  const app = await createApp(databaseUrl, miniappConfig, billingConfig, undefined, whitePanel, adminConfig);
+  const whitePanel = squadUuid ? {
+    panel: new (await import('./panel/remnawave.js')).RemnawaveClient(panel.baseUrl, panel.token), squadUuid,
+  } : undefined;
+  const subscriptionPanel = new (await import('./panel/subscription-client.js')).PanelSubscriptionClient(panel.baseUrl, subscription.gate);
+  const app = await createApp(databaseUrl, miniappConfig, billingConfig, undefined, whitePanel, adminConfig, subscriptionPanel);
   app.enableShutdownHooks();
   await app.listen(3000, '0.0.0.0');
 } catch {

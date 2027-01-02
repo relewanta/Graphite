@@ -38,3 +38,8 @@ it('converts only the unfulfilled portion of an addon using the resulting limit'
   expect(daysForPayment(0, 1200)).toBe(0);
   expect(daysForPayment(300, 100)).toBe(90);
 });
+it('uses the paid base price when a trial has one slot', async () => {
+  const { renewalPrice } = await import('../src/billing/billing-values.js');
+  expect(renewalPrice(19_900, 4_900, 1)).toBe(19_900);
+  expect(renewalPrice(19_900, 4_900, 4)).toBe(24_800);
+});

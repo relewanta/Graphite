@@ -32,7 +32,8 @@ beforeAll(async () => {
     cwd: workspace, env: { ...process.env, DATABASE_URL: url.toString() }, stdio: 'pipe',
   });
   database = new DatabaseService(url.toString());
-  app = await createApp(url.toString(), { botToken: 'test', mainSquadUuid: config.squad, whiteEnabled: true },
+  app = await createApp(url.toString(), { botToken: 'test', mainSquadUuid: config.squad, whiteEnabled: true,
+    subscriptionOrigin: 'https://subs.example.test' },
     null, undefined, undefined, config);
   await app.listen(0, '127.0.0.1');
   config.host = new URL(await app.getUrl()).host;
@@ -120,9 +121,9 @@ it('adds days once to an issued trial and keeps unspent traffic past expiration'
   expect(current).toMatchObject({ paidUntil: null, expiresAt: expiry, state: 'PENDING' });
   expect(current.manualUntil?.getTime()).toBeLessThan(Date.now() + 2 * 86_400_000 + 1_000);
   expect(current.manualUntil?.getTime()).toBeGreaterThan(Date.now() + 2 * 86_400_000 - 5_000);
-  expect((await request(`users/${userId}/grants/${randomUUID()}`, { kind: 'gigabytes', amount: 2 }, session)).status).toBe(201);
+  expect((await request(`users/${userId}/grants/${randomUUID()}`, { kind: 'gigabytes', amount: 2 }, session)).status).toBe(409);
   expect(await database.client.whiteAccess.findUnique({ where: { subscriptionId: trial.id } }))
-    .toMatchObject({ targetBytes: 3_221_225_472n, trialGranted: true });
+    .toMatchObject({ targetBytes: 1_073_741_824n, trialGranted: true });
 });
 
 it('validates message size, UTF-16 ranges, button count and media signatures', () => {
@@ -183,4 +184,21 @@ it('reuses uploaded media, respects retry_after and never replays an uncertain s
   expect(sendPhoto.mock.calls.every((call) => call[2]?.caption === 'Привет' && !!call[2]?.reply_markup)).toBe(true);
   expect(await (await request(`broadcasts/${id}`, undefined, session)).json())
     .toMatchObject({ sent: 2, unknown: 1, pending: 0, failed: 0 });
+});
+
+
+it('queues the first white grant once for an active paid subscription', async () => {
+  const session = await signIn('first-white-grant');
+  const users = new UsersService(database);
+  const paidUserId = await users.ensureTelegramUser(779);
+  const paidUntil = new Date(Date.now() + 2 * 86_400_000);
+  const paid = await database.client.subscription.create({
+    data: { userId: paidUserId, panelUserId: 101n, state: 'ISSUED', expiresAt: paidUntil, paidUntil },
+  });
+  const path = `users/${paidUserId}/grants/${randomUUID()}`;
+  for (let count = 0; count < 2; count++) {
+    expect((await request(path, { kind: 'gigabytes', amount: 2 }, session)).status).toBe(201);
+  }
+  expect(await database.client.whiteAccess.findUnique({ where: { subscriptionId: paid.id } }))
+    .toMatchObject({ targetBytes: 2_147_483_648n, trialGranted: false, nextAttemptAt: expect.any(Date) });
 });
